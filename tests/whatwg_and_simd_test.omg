@@ -682,3 +682,48 @@ public machine test_shift_jis_recovery()
         }
     );
 }
+
+// Encoding Standard §12.2.1. Consecutive escapes produce errors but
+// still change state. A trail ESC starts a new escape after the error.
+machine check_iso2022_recovery(
+    input: @[u8],
+    expected: @[u8],
+    offset: u64
+)
+    crashes? Trap
+{
+    mutable output: [u8; 16];
+    require_true(!|iso_2022_jp_codec|::validate_iso_2022_jp(input));
+    require_true(
+        match |iso_2022_jp_codec|::iso_2022_jp_to_utf8(input, |encoding_domains|::TranscodeMode::Strict, @mutable output[..]) {
+            |encoding_domains|::TranscodeResult::InvalidInput { byte_offset } -> byte_offset == offset,
+            _ -> false
+        }
+    );
+    require_true(
+        match |iso_2022_jp_codec|::iso_2022_jp_to_utf8(input, |encoding_domains|::TranscodeMode::Lossy, @mutable output[..]) {
+            |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } ->
+                had_replacements && written_length == expected.length && written_length <= output.length && |slice_ops|::bytes_equal(
+                    @output[..written_length],
+                    expected
+                ),
+            _ -> false
+        }
+    );
+}
+
+public machine test_iso2022_recovery()
+    satisfies WhatwgAndSimdTests::run
+    crashes? Trap
+{
+    check_iso2022_recovery("\x1b(B\x1b(J\x5c", "\xef\xbf\xbd\xc2\xa5", 3);
+    check_iso2022_recovery("\x1b(B\x1b(J\x1b(I!", "\xef\xbf\xbd\xef\xbf\xbd\xef\xbd\xa1", 3);
+    check_iso2022_recovery("\x1b$B!\x00$\x22", "\xef\xbf\xbd\xe3\x81\x82", 3);
+    check_iso2022_recovery("\x1b$B!\x80$\x22", "\xef\xbf\xbd\xe3\x81\x82", 3);
+    check_iso2022_recovery("\x1b$B!\x1b(BA", "\xef\xbf\xbdA", 3);
+    check_iso2022_recovery("\x1b$B!\x1b", "\xef\xbf\xbd\xef\xbf\xbd", 3);
+    check_iso2022_recovery("\x1b(\x1b(B", "\xef\xbf\xbd(", 0);
+    require_true(|iso_2022_jp_codec|::validate_iso_2022_jp("\x1b(I!\x1b(J~"));
+    mutable output: [u8; 2];
+    require_true(|iso_2022_jp_codec|::iso_2022_jp_to_utf8("\x1b(B\x1b(B", |encoding_domains|::TranscodeMode::Lossy, @mutable output[..]) in |encoding_domains|::TranscodeResult::BufferTooSmall);
+}
