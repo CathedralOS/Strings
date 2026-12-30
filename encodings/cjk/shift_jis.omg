@@ -342,9 +342,14 @@ public machine shift_jis_to_utf8(
             reaches none
             terminates by bytes.length - input_offset
         {
+            // Only an ASCII trail is reprocessed on error.
+            let bad_step: u64 = match trail_byte <= 0x7Fu8 {
+                true -> 1u64,
+                false -> 2u64
+            };
             transition (trail_byte >= 0x40u8 && trail_byte <= 0x7Eu8) || (trail_byte >= 0x80u8 && trail_byte <= 0xFCu8) {
                 true -> emit_mapped_pair(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, trail_byte),
-                false -> handle_invalid(bytes, input_offset, 1u64, transcode_mode, destination, written_length)
+                false -> handle_invalid(bytes, input_offset, bad_step, transcode_mode, destination, written_length)
             }
         }
 

@@ -618,3 +618,67 @@ public machine test_gb18030_recovery()
     );
     require_true(|gb18030_codec|::gb18030_to_utf8("\x81\x30", |encoding_domains|::TranscodeMode::Lossy, @mutable output[..2]) in |encoding_domains|::TranscodeResult::BufferTooSmall);
 }
+
+// Encoding Standard §12.1.1. Keep an ASCII byte after a malformed
+// prefix, and consume a non-ASCII offender as part of the error.
+machine check_euc_jp_recovery(
+    input: @[u8],
+    expected: @[u8]
+)
+    crashes? Trap
+{
+    mutable output: [u8; 8];
+    require_true(
+        match |euc_jp_codec|::euc_jp_to_utf8(input, |encoding_domains|::TranscodeMode::Lossy, @mutable output[..]) {
+            |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } ->
+                had_replacements && written_length == expected.length && written_length <= output.length && |slice_ops|::bytes_equal(
+                    @output[..written_length],
+                    expected
+                ),
+            _ -> false
+        }
+    );
+}
+
+public machine test_euc_jp_recovery()
+    satisfies WhatwgAndSimdTests::run
+    crashes? Trap
+{
+    check_euc_jp_recovery("\x8f", "\xef\xbf\xbd");
+    check_euc_jp_recovery("\x8f\xa1", "\xef\xbf\xbd");
+    check_euc_jp_recovery("\x8f!", "\xef\xbf\xbd!");
+    check_euc_jp_recovery("\x8f\xff", "\xef\xbf\xbd");
+    check_euc_jp_recovery("\x8f\x8e\xa4\xa2", "\xef\xbf\xbd\xe3\x81\x82");
+    check_euc_jp_recovery("\x8f\xa1!", "\xef\xbf\xbd!");
+    check_euc_jp_recovery("\x8f\xfe\x80!", "\xef\xbf\xbd!");
+    check_euc_jp_recovery("\x8f\xa1\xa1!", "\xef\xbf\xbd!");
+    mutable output: [u8; 8];
+    require_true(
+        match |euc_jp_codec|::euc_jp_to_utf8("A\x8f\xa1", |encoding_domains|::TranscodeMode::Strict, @mutable output[..]) {
+            |encoding_domains|::TranscodeResult::InvalidInput { byte_offset } -> byte_offset == 1,
+            _ -> false
+        }
+    );
+    require_true(|euc_jp_codec|::euc_jp_to_utf8("\x8f\xa1", |encoding_domains|::TranscodeMode::Lossy, @mutable output[..2]) in |encoding_domains|::TranscodeResult::BufferTooSmall);
+}
+
+public machine test_shift_jis_recovery()
+    satisfies WhatwgAndSimdTests::run
+    crashes? Trap
+{
+    mutable output: [u8; 13];
+    let input: @[u8] = "\x81\xfd\x81\xfe\xfc\xff\x81!";
+    require_true(
+        match |shift_jis_codec|::shift_jis_to_utf8(input, |encoding_domains|::TranscodeMode::Lossy, @mutable output[..]) {
+            |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } ->
+                had_replacements && written_length == 13 && |slice_ops|::bytes_equal(@output[..], "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd!"),
+            _ -> false
+        }
+    );
+    require_true(
+        match |shift_jis_codec|::shift_jis_to_utf8("A\x81\xff", |encoding_domains|::TranscodeMode::Strict, @mutable output[..]) {
+            |encoding_domains|::TranscodeResult::InvalidInput { byte_offset } -> byte_offset == 1,
+            _ -> false
+        }
+    );
+}
