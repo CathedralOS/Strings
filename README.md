@@ -11,6 +11,7 @@ Proof-checked, zero-allocation, SIMD-accelerated string operations, full Unicode
 - **Full official Unicode 18.0.0 UCD (`operations/unicode.omg` + `operations/ucd/`):** Packed `.rodata` tables generated directly from official Unicode 18.0.0 UCD data:
   - Full-plane simple + common case folding (`CaseFolding.txt` status `C` + `S`).
   - Full UAX #29 Extended Grapheme Clusters (`Extended_Pictographic`, `Prepend`, `Regional_Indicator`, and Unicode 18.0.0 GB9c `InCB` Indic Conjunct Break) — **853 / 853 (100%)** official `GraphemeBreakTest.txt` cases verified.
+  - UAX #31 `ID_Start` and `ID_Continue` in one allocation-free scalar lookup. See [identifier properties](#identifier-properties).
   - Full UAX #15 Canonical Decomposition (`normalize_nfd`) and Canonical Composition (`normalize_nfc`) with CCC ordering, Hangul algorithmic (de)composition, and `CompositionExclusions` in caller-owned buffers — **20,171 / 20,171 (201,710 NFC/NFD assertions, 100%)** official `NormalizationTest.txt` verified.
 - **`simdutf`-grade portable SIMD hot paths:** Keiser-Lemire SIMD multi-byte UTF-8 validation (`validate_utf8`) and single-pass fused scalar counting (`count_utf8_scalars`), AVX2/SSSE3 UTF-16 & UTF-32 ASCII widen/narrow, and AVX2/128-bit ASCII scanning, search, and branchless case transforms — all guarded by `|x86|::cpu_supports` with zero traps across `x86_64`, `arm64` NEON, and `wasm32` SIMD128.
 - **Zero-cost nominal encoding domains & stable wire IDs:** All 44 encodings have distinct zero-cost nominal domains (`@[u8] in Utf8`, `EncodedBytes in Utf16Le`, `ShiftJis`, `Gb18030`, `Big5`, `Windows1252`, etc.), and public wire-facing enums/structs carry stable `#1..#N` wire schema markers.
@@ -32,6 +33,9 @@ Strings/
 │   └── ucd/                              # Packed .rodata Unicode 18.0.0 UCD tables
 │       ├── case_folding.omg              # CaseFolding.txt (C + S) across all planes
 │       ├── grapheme.omg                  # GraphemeBreakProperty + Extended_Pictographic + InCB
+│       ├── identifier_data.omg           # Shared property pages and directory
+│       ├── identifiers.omg               # UAX #31 ID_Start and ID_Continue
+│       ├── UNICODE-LICENSE.txt           # Unicode data license
 │       └── normalization.omg             # CCC + flattened canonical decompositions + composition pairs
 ├── encodings/                            # Complete WHATWG Encoding Standard + extended codecs
 │   ├── domains.omg                       # All 44 nominal encoding domains, EncodingId (#1..#44), BOM detection
@@ -118,6 +122,43 @@ machine decode_next_chunk(
         utf8_out
     )
 }
+```
+
+### Identifier properties
+
+Use [`identifiers::lookup`](operations/ucd/identifiers.omg) to inspect both
+Unicode 18.0.0 properties for one scalar. `start` means `ID_Start` and
+`continuation` means `ID_Continue`. Every start also continues an identifier.
+Surrogates and values above U+10FFFF have neither property. Callers choose
+their language additions. For example ECMAScript also permits `$` and `_`
+at the start. This operation performs no normalization or `XID_*` mapping.
+
+```omega
+use {strings}/operations/ucd/identifiers.omg;
+
+machine starts_word(
+    scalar: u32
+) -> bool8
+    reaches none
+{
+    let properties: |identifiers|::Properties = |identifiers|::lookup(scalar);
+    properties.start
+}
+```
+
+The ASCII path uses direct comparisons. A 4,352-byte directory indexes
+132 distinct pages of 64 bytes each for the full range. Each code point
+occupies two bits within its page. The [generator](tools/generate_identifiers.py)
+verifies the SHA-256 of the original file, checks all 1,114,112 lookups
+against its ranges and compares the generated source with the checked-in
+table. Run with Python 3.10 or newer. The build itself uses the checked-in
+table offline. See the [Unicode license](operations/ucd/UNICODE-LICENSE.txt).
+
+```sh
+mkdir -p build
+curl -fL https://www.unicode.org/Public/18.0.0/ucd/DerivedCoreProperties.txt -o build/DerivedCoreProperties.txt
+python3 tools/generate_identifiers.py --check build/DerivedCoreProperties.txt
+omega build --compare-tests --group UnicodeUcdTests::run build.omg
 ```
 
 ### Unicode 18.0.0 Normalization & Grapheme Stepping (`operations/unicode.omg`)

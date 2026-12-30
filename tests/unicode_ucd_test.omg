@@ -2,6 +2,7 @@
 // and UAX #15 caller-buffered NFC/NFD normalization (Psi + native).
 use {omega}/language/core/collections/slice.omg as slice_ops;
 use operations/unicode.omg as unicode_ops;
+use operations/ucd/identifiers.omg;
 
 public trait UnicodeUcdTests {
     machine run()
@@ -133,4 +134,50 @@ public machine test_ucd_normalization_nfc_and_nfd()
     require_true(|unicode_ops|::normalize_nfc(@bad_utf8[..], @mutable out[..]) in |unicode_ops|::NormalizeResult::InvalidUtf8);
     mutable tiny: [u8; 2];
     require_true(|unicode_ops|::normalize_nfd(@hangul_lvt[..], @mutable tiny[..]) in |unicode_ops|::NormalizeResult::BufferTooSmall);
+}
+
+machine require_identifier(
+    scalar: u32,
+    start: bool8,
+    continuation: bool8
+)
+    crashes? Trap
+{
+    let row: |identifiers|::Properties = |identifiers|::lookup(scalar);
+    require_true(row.start == start);
+    require_true(row.continuation == continuation);
+}
+
+public machine test_identifier_properties()
+    satisfies UnicodeUcdTests::run
+    crashes? Trap
+{
+    require_identifier(0, false, false);
+    require_identifier(0x24, false, false);
+    require_identifier(0x30, false, true);
+    require_identifier(0x41, true, true);
+    require_identifier(0x5f, false, true);
+    require_identifier(0x7a, true, true);
+    require_identifier(0x7f, false, false);
+    require_identifier(0xaa, true, true);
+    require_identifier(0xb7, false, true);
+    require_identifier(0x301, false, true);
+    // U+037A has ID_Start but not XID_Start.
+    require_identifier(0x37a, true, true);
+    require_identifier(0x200c, false, true);
+    require_identifier(0x200d, false, true);
+    require_identifier(0x2118, true, true);
+    require_identifier(0xd800, false, false);
+    require_identifier(0xdfff, false, false);
+    require_identifier(0x10400, true, true);
+    require_identifier(0x1f4a9, false, false);
+    require_identifier(0x3d000, true, true);
+    require_identifier(0x3fbff, true, true);
+    require_identifier(0x3fc00, false, false);
+    require_identifier(0xe0100, false, true);
+    require_identifier(0xe01ef, false, true);
+    require_identifier(0xe01f0, false, false);
+    require_identifier(0x10ffff, false, false);
+    require_identifier(0x110000, false, false);
+    require_identifier(0xffffffff, false, false);
 }
