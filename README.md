@@ -59,7 +59,14 @@ Each multi-byte or restricted encoding provides `validate_*` and `admit_*` machi
 - **`encodings/utf16.omg`**: `validate_utf16_le`, `validate_utf16_be`, `admit_utf16_le`, `admit_utf16_be`, `utf16_le_to_utf8`, `utf16_be_to_utf8`, `utf8_to_utf16_le`, `utf8_to_utf16_be`.
 - **`encodings/utf32.omg`**: `validate_utf32_le`, `validate_utf32_be`, `admit_utf32_le`, `admit_utf32_be`, `utf32_le_to_utf8`, `utf32_be_to_utf8`, `utf8_to_utf32_le`, `utf8_to_utf32_be`.
 - **`encodings/latin1.omg`**: `validate_latin1`, `latin1_to_utf8`, `utf8_to_latin1`.
-- **`encodings/windows1252.omg`**: `validate_windows1252`, `admit_windows1252`, `windows1252_to_utf8`, `utf8_to_windows1252`.
+- **`encodings/windows1252.omg`**: `validate_windows1252`, `admit_windows1252`, `windows1252_to_utf8`, `utf8_to_windows1252`, `web_windows1252_to_utf8`.
+  Use `web_windows1252_to_utf8(input_bytes, output_buffer)` for the
+  [WHATWG Windows-1252 index](https://encoding.spec.whatwg.org/index-windows-1252.txt).
+  Bytes 81, 8D, 8F, 90 and 9D in hexadecimal decode to the corresponding
+  C1 controls. Every byte has a mapping and a successful result reports
+  no replacements. Provide up to three output bytes per input byte.
+  The ordinary code-page decoder retains its strict rejection and lossy
+  replacement behavior for those five bytes.
 - **`encodings/cp437.omg`**: `validate_cp437`, `cp437_to_utf8`, `utf8_to_cp437`.
 - **`encodings/shift_jis.omg`**: `validate_shift_jis`, `admit_shift_jis`, `shift_jis_to_utf8`, `utf8_to_shift_jis`.
 - **`encodings/euc_jp.omg`**: `validate_euc_jp`, `admit_euc_jp`, `euc_jp_to_utf8`, `utf8_to_euc_jp`.
