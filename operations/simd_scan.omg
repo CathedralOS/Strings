@@ -21,10 +21,23 @@ public machine first_non_ascii(
     reaches none
     ensures result >= start_offset && result <= input_bytes.length
 {
-    let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
-    let found: u64 = match has_avx2 {
-        true -> scan_avx2(input_bytes, start_offset),
-        false -> scan_128(input_bytes, start_offset)
+    // Decoders resume this scan after each non-ASCII scalar. Resolve
+    // short runs with eight portable blocks before querying CPU
+    // features, and dispatch only if a whole AVX2 block remains.
+    let prefix: u64 = 128u64;
+    let found: u64 = match {
+        start_offset == input_bytes.length || input_bytes[start_offset] >= 0x80u8 -> start_offset,
+        input_bytes.length - start_offset < 16u64 -> scan_scalar(input_bytes, start_offset),
+        input_bytes.length - start_offset < prefix + 32u64 -> scan_128(input_bytes, start_offset),
+        _ -> {
+            let end: u64 = start_offset + prefix;
+            let first: u64 = scan_128(@input_bytes[..end], start_offset);
+            match {
+                first < end -> first,
+                |x86|::cpu_supports(|x86|::Feature::Avx2) -> scan_avx2(input_bytes, end),
+                _ -> scan_128(input_bytes, end)
+            }
+        }
     };
     found
 
