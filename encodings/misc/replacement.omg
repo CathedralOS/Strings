@@ -1,0 +1,90 @@
+// WHATWG `replacement` encoding (`reaches none`).
+// Security sentinel encoding for legacy XSS-prone encodings (ISO-2022-KR, HZ-GB-2312, etc.):
+// decodes any non-empty byte stream to a single U+FFFD replacement character (or InvalidInput in Strict mode).
+use {omega}/language/core/collections/slice.omg as slice_ops;
+use encodings/domains.omg as encoding_domains;
+use encodings/unicode/utf8.omg as utf8_codec;
+
+public machine validate_replacement(
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    input_bytes.length == 0u64
+}
+
+public machine replacement_to_utf8(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    transition input_bytes.length == 0u64 {
+        true -> |encoding_domains|::TranscodeResult::Ok { written_length: 0u64, had_replacements: false },
+        false -> handle_non_empty(mode, output_buffer)
+    }
+
+    machine handle_non_empty(
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8]
+    ) -> |encoding_domains|::TranscodeResult
+        reaches none
+    {
+        transition transcode_mode {
+            |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: 0u64 },
+            |encoding_domains|::TranscodeMode::Lossy -> emit_replacement(destination)
+        }
+    }
+
+    machine emit_replacement(
+        destination: @mutable [u8]
+    ) -> |encoding_domains|::TranscodeResult
+        reaches none
+    {
+        let encoded: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(|utf8_codec|::UNICODE_REPLACEMENT_SCALAR, destination);
+        transition encoded {
+            |utf8_codec|::EncodeScalarResult::Ok { length } -> |encoding_domains|::TranscodeResult::Ok { written_length: length, had_replacements: true },
+            |utf8_codec|::EncodeScalarResult::BufferTooSmall -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+            |utf8_codec|::EncodeScalarResult::InvalidScalar -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: 0u64 }
+        }
+    }
+}
+
+// Per WHATWG Encoding Standard, encoding with `replacement` uses the UTF-8 encoder.
+public machine utf8_to_replacement(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    let is_valid: bool8 = |utf8_codec|::validate_utf8(input_bytes);
+    transition {
+        is_valid && input_bytes.length <= output_buffer.length -> copy_valid(input_bytes, output_buffer),
+        is_valid -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+        _ -> fallback_mode(mode)
+    }
+
+    machine copy_valid(
+        bytes: @[u8],
+        destination: @mutable [u8]
+    ) -> |encoding_domains|::TranscodeResult
+        requires bytes.length <= destination.length
+        reaches none
+    {
+        _ = |slice_ops|::copy_bytes_range(bytes, destination, 0u64, 0u64, bytes.length);
+        |encoding_domains|::TranscodeResult::Ok { written_length: bytes.length, had_replacements: false }
+    }
+
+    machine fallback_mode(
+        transcode_mode: |encoding_domains|::TranscodeMode
+    ) -> |encoding_domains|::TranscodeResult
+        reaches none
+    {
+        transition transcode_mode {
+            |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: 0u64 },
+            |encoding_domains|::TranscodeMode::Lossy -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: 0u64 }
+        }
+    }
+}

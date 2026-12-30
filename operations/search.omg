@@ -1,5 +1,14 @@
-// Layer 1: Zero-allocation byte-slice search and lifetime-preserving splitting.
+// Zero-allocation SIMD-accelerated byte-slice search and lifetime-preserving splitting (`reaches none`).
+// Uses dual-endpoint AVX2 (`u8x32`) / portable 128-bit (`u8x16`) filtering by default
+// for substring search and backward SIMD scanning for `find_last_byte`.
+use {hardware}/simd/mask.omg as simd_mask;
+use {hardware}/simd/simd.omg;
+use {hardware}/simd/u8x16.omg;
+use {hardware}/simd/u8x32.omg;
 use {omega}/language/core/collections/slice.omg as slice_ops;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+use {omega}/language/core/numeric/integer.omg as integer_ops;
+use operations/simd_scan.omg;
 
 public data SplitBytes<'backing> [copy] {
     case Found(head: @'backing [u8], tail: @'backing [u8]);
@@ -18,7 +27,7 @@ public machine find_bytes(
     transition {
         needle.length == 0u64 -> start_offset,
         needle.length > haystack.length - start_offset -> haystack.length,
-        needle.length == 1u64 -> |slice_ops|::find_byte(haystack, needle[0u64], start_offset),
+        needle.length == 1u64 -> |simd_scan|::find_byte_simd(haystack, needle[0u64], start_offset),
         _ -> search_checked(haystack, needle, start_offset)
     }
 
@@ -32,14 +41,342 @@ public machine find_bytes(
         reaches none
         ensures result >= start_index && result <= haystack_slice.length
     {
-        let found: u64 = search_subslice(haystack_slice, needle_slice, start_index, haystack_slice.length - needle_slice.length);
+        let last_start: u64 = haystack_slice.length - needle_slice.length;
+        let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
+        let found: u64 = match has_avx2 {
+            true -> search_avx2_entry(haystack_slice, needle_slice, start_index, last_start),
+            false -> search_128_entry(haystack_slice, needle_slice, start_index, last_start)
+        };
         transition found >= start_index && found <= haystack_slice.length {
             true -> found,
             false -> haystack_slice.length
         }
     }
 
-    machine search_subslice(
+    machine verify_interior(
+        haystack_slice: @[u8],
+        needle_slice: @[u8],
+        candidate: u64
+    ) -> bool8
+        requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+        requires candidate <= haystack_slice.length - needle_slice.length
+        reaches none
+    {
+        transition needle_slice.length == 2u64 {
+            true -> true,
+            false ->
+                |slice_ops|::bytes_equal(
+                    @haystack_slice[candidate + 1u64..candidate + needle_slice.length - 1u64],
+                    @needle_slice[1u64..needle_slice.length - 1u64]
+                )
+        }
+    }
+
+    machine search_avx2_entry(
+        haystack_slice: @[u8],
+        needle_slice: @[u8],
+        start_index: u64,
+        last_start: u64
+    ) -> u64
+        requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+        requires last_start == haystack_slice.length - needle_slice.length && start_index <= last_start
+        requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+        reaches none
+        ensures result <= haystack_slice.length
+    {
+        let first_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(needle_slice[0u64]);
+        let last_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(needle_slice[needle_slice.length - 1u64]);
+        search_avx2_loop(haystack_slice, needle_slice, start_index, last_start, @first_vec, @last_vec)
+
+        machine search_avx2_loop(
+            haystack_slice: @[u8],
+            needle_slice: @[u8],
+            offset: u64,
+            last_start: u64,
+            first_vec: @|simd|::Lanes<u8, 32>,
+            last_vec: @|simd|::Lanes<u8, 32>
+        ) -> u64
+            requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+            requires last_start == haystack_slice.length - needle_slice.length && offset <= haystack_slice.length
+            requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+            reaches none
+            ensures result <= haystack_slice.length
+            terminates by haystack_slice.length - offset
+        {
+            transition offset <= last_start && last_start - offset >= 31u64 {
+                true -> step_avx2(haystack_slice, needle_slice, offset, last_start, first_vec, last_vec),
+                false -> search_128_entry(haystack_slice, needle_slice, offset, last_start)
+            }
+
+            machine step_avx2(
+                haystack_slice: @[u8],
+                needle_slice: @[u8],
+                offset: u64,
+                last_start: u64,
+                first_vec: @|simd|::Lanes<u8, 32>,
+                last_vec: @|simd|::Lanes<u8, 32>
+            ) -> u64
+                requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+                requires last_start == haystack_slice.length - needle_slice.length
+                requires offset <= last_start && last_start - offset >= 31u64
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+                ensures result <= haystack_slice.length
+                terminates by haystack_slice.length - offset
+            {
+                let first_block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(haystack_slice, offset);
+                let last_block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(haystack_slice, offset + needle_slice.length - 1u64);
+                let first_eq: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@first_block, first_vec);
+                let last_eq: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@last_block, last_vec);
+                let both_eq: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@first_eq, @last_eq);
+                let mask: u32 = |u8x32|::to_bitmask(@both_eq);
+                transition mask == 0u32 {
+                    true -> search_avx2_loop(haystack_slice, needle_slice, offset + 32u64, last_start, first_vec, last_vec),
+                    false -> drain_avx2_mask(haystack_slice, needle_slice, offset, last_start, first_vec, last_vec, mask)
+                }
+            }
+
+            machine drain_avx2_mask(
+                haystack_slice: @[u8],
+                needle_slice: @[u8],
+                offset: u64,
+                last_start: u64,
+                first_vec: @|simd|::Lanes<u8, 32>,
+                last_vec: @|simd|::Lanes<u8, 32>,
+                mask: u32
+            ) -> u64
+                requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+                requires last_start == haystack_slice.length - needle_slice.length
+                requires offset <= last_start && last_start - offset >= 31u64
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+                ensures result <= haystack_slice.length
+                terminates by haystack_slice.length - offset
+            {
+                let hit_lane: u64 = find_verified_in_mask(haystack_slice, needle_slice, offset, mask);
+                transition hit_lane < 32u64 {
+                    true -> offset + hit_lane,
+                    false -> search_avx2_loop(haystack_slice, needle_slice, offset + 32u64, last_start, first_vec, last_vec)
+                }
+
+                machine find_verified_in_mask(
+                    haystack_slice: @[u8],
+                    needle_slice: @[u8],
+                    block_offset: u64,
+                    remaining_mask: u32
+                ) -> u64
+                    requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+                    requires block_offset <= haystack_slice.length - needle_slice.length
+                    requires haystack_slice.length - needle_slice.length - block_offset >= 31u64
+                    reaches none
+                    ensures result <= 32u64
+                    terminates by remaining_mask
+                {
+                    transition remaining_mask == 0u32 {
+                        true -> 32u64,
+                        false -> test_bit(haystack_slice, needle_slice, block_offset, remaining_mask)
+                    }
+
+                    machine test_bit(
+                        haystack_slice: @[u8],
+                        needle_slice: @[u8],
+                        block_offset: u64,
+                        remaining_mask: u32
+                    ) -> u64
+                        requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+                        requires block_offset <= haystack_slice.length - needle_slice.length
+                        requires haystack_slice.length - needle_slice.length - block_offset >= 31u64
+                        requires remaining_mask > 0u32
+                        reaches none
+                        ensures result <= 32u64
+                        terminates by remaining_mask
+                    {
+                        let lane: u64 = |integer_ops|::trailing_zeros_u32(remaining_mask) as u64;
+                        let cleared: u32 = remaining_mask & (remaining_mask - 1u32);
+                        transition lane < 32u64 && cleared < remaining_mask {
+                            true -> check_lane(haystack_slice, needle_slice, block_offset, lane, remaining_mask, cleared),
+                            false -> 32u64
+                        }
+                    }
+
+                    machine check_lane(
+                        haystack_slice: @[u8],
+                        needle_slice: @[u8],
+                        block_offset: u64,
+                        lane: u64,
+                        previous_mask: u32,
+                        cleared: u32
+                    ) -> u64
+                        requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+                        requires block_offset <= haystack_slice.length - needle_slice.length
+                        requires haystack_slice.length - needle_slice.length - block_offset >= 31u64
+                        requires lane < 32u64 && cleared < previous_mask
+                        reaches none
+                        ensures result <= 32u64
+                        terminates by previous_mask
+                    {
+                        let matched: bool8 = verify_interior(haystack_slice, needle_slice, block_offset + lane);
+                        transition matched {
+                            true -> lane,
+                            false -> find_verified_in_mask(haystack_slice, needle_slice, block_offset, cleared)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    machine search_128_entry(
+        haystack_slice: @[u8],
+        needle_slice: @[u8],
+        offset: u64,
+        last_start: u64
+    ) -> u64
+        requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+        requires last_start == haystack_slice.length - needle_slice.length && offset <= haystack_slice.length
+        reaches none
+        ensures result <= haystack_slice.length
+    {
+        let first_vec: |simd|::Lanes<u8, 16> = |u8x16|::splat(needle_slice[0u64]);
+        let last_vec: |simd|::Lanes<u8, 16> = |u8x16|::splat(needle_slice[needle_slice.length - 1u64]);
+        search_128_loop(haystack_slice, needle_slice, offset, last_start, @first_vec, @last_vec)
+
+        machine search_128_loop(
+            haystack_slice: @[u8],
+            needle_slice: @[u8],
+            offset: u64,
+            last_start: u64,
+            first_vec: @|simd|::Lanes<u8, 16>,
+            last_vec: @|simd|::Lanes<u8, 16>
+        ) -> u64
+            requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+            requires last_start == haystack_slice.length - needle_slice.length && offset <= haystack_slice.length
+            reaches none
+            ensures result <= haystack_slice.length
+            terminates by haystack_slice.length - offset
+        {
+            transition offset <= last_start && last_start - offset >= 15u64 {
+                true -> step_128(haystack_slice, needle_slice, offset, last_start, first_vec, last_vec),
+                false -> search_scalar(haystack_slice, needle_slice, offset, last_start)
+            }
+
+            machine step_128(
+                haystack_slice: @[u8],
+                needle_slice: @[u8],
+                offset: u64,
+                last_start: u64,
+                first_vec: @|simd|::Lanes<u8, 16>,
+                last_vec: @|simd|::Lanes<u8, 16>
+            ) -> u64
+                requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+                requires last_start == haystack_slice.length - needle_slice.length
+                requires offset <= last_start && last_start - offset >= 15u64
+                reaches none
+                ensures result <= haystack_slice.length
+                terminates by haystack_slice.length - offset
+            {
+                let first_block: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(haystack_slice, offset);
+                let last_block: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(haystack_slice, offset + needle_slice.length - 1u64);
+                let first_eq: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@first_block, first_vec);
+                let last_eq: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@last_block, last_vec);
+                let both_eq: |simd_mask|::Mask<u8, 16> = |simd_mask|::and_u8x16(@first_eq, @last_eq);
+                let mask: u64 = |simd_mask|::to_bitmask_u8x16(@both_eq);
+                transition mask == 0u64 {
+                    true -> search_128_loop(haystack_slice, needle_slice, offset + 16u64, last_start, first_vec, last_vec),
+                    false -> drain_128_mask(haystack_slice, needle_slice, offset, last_start, first_vec, last_vec, mask)
+                }
+            }
+
+            machine drain_128_mask(
+                haystack_slice: @[u8],
+                needle_slice: @[u8],
+                offset: u64,
+                last_start: u64,
+                first_vec: @|simd|::Lanes<u8, 16>,
+                last_vec: @|simd|::Lanes<u8, 16>,
+                mask: u64
+            ) -> u64
+                requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+                requires last_start == haystack_slice.length - needle_slice.length
+                requires offset <= last_start && last_start - offset >= 15u64
+                reaches none
+                ensures result <= haystack_slice.length
+                terminates by haystack_slice.length - offset
+            {
+                let hit_lane: u64 = find_verified_in_mask16(haystack_slice, needle_slice, offset, mask);
+                transition hit_lane < 16u64 {
+                    true -> offset + hit_lane,
+                    false -> search_128_loop(haystack_slice, needle_slice, offset + 16u64, last_start, first_vec, last_vec)
+                }
+
+                machine find_verified_in_mask16(
+                    haystack_slice: @[u8],
+                    needle_slice: @[u8],
+                    block_offset: u64,
+                    remaining_mask: u64
+                ) -> u64
+                    requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+                    requires block_offset <= haystack_slice.length - needle_slice.length
+                    requires haystack_slice.length - needle_slice.length - block_offset >= 15u64
+                    reaches none
+                    ensures result <= 16u64
+                    terminates by remaining_mask
+                {
+                    transition remaining_mask == 0u64 {
+                        true -> 16u64,
+                        false -> test_bit16(haystack_slice, needle_slice, block_offset, remaining_mask)
+                    }
+
+                    machine test_bit16(
+                        haystack_slice: @[u8],
+                        needle_slice: @[u8],
+                        block_offset: u64,
+                        remaining_mask: u64
+                    ) -> u64
+                        requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+                        requires block_offset <= haystack_slice.length - needle_slice.length
+                        requires haystack_slice.length - needle_slice.length - block_offset >= 15u64
+                        requires remaining_mask > 0u64
+                        reaches none
+                        ensures result <= 16u64
+                        terminates by remaining_mask
+                    {
+                        let lane: u64 = |integer_ops|::trailing_zeros_u64(remaining_mask) as u64;
+                        let cleared: u64 = remaining_mask & (remaining_mask - 1u64);
+                        transition lane < 16u64 && cleared < remaining_mask {
+                            true -> check_lane16(haystack_slice, needle_slice, block_offset, lane, remaining_mask, cleared),
+                            false -> 16u64
+                        }
+                    }
+
+                    machine check_lane16(
+                        haystack_slice: @[u8],
+                        needle_slice: @[u8],
+                        block_offset: u64,
+                        lane: u64,
+                        previous_mask: u64,
+                        cleared: u64
+                    ) -> u64
+                        requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+                        requires block_offset <= haystack_slice.length - needle_slice.length
+                        requires haystack_slice.length - needle_slice.length - block_offset >= 15u64
+                        requires lane < 16u64 && cleared < previous_mask
+                        reaches none
+                        ensures result <= 16u64
+                        terminates by previous_mask
+                    {
+                        let matched: bool8 = verify_interior(haystack_slice, needle_slice, block_offset + lane);
+                        transition matched {
+                            true -> lane,
+                            false -> find_verified_in_mask16(haystack_slice, needle_slice, block_offset, cleared)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    machine search_scalar(
         haystack_slice: @[u8],
         needle_slice: @[u8],
         candidate_offset: u64,
@@ -70,7 +407,7 @@ public machine find_bytes(
             ensures result <= haystack_slice.length
             terminates by haystack_slice.length - candidate_offset
         {
-            let first_hit: u64 = |slice_ops|::find_byte(haystack_slice, needle_slice[0u64], candidate_offset);
+            let first_hit: u64 = |simd_scan|::find_byte_simd(haystack_slice, needle_slice[0u64], candidate_offset);
             transition first_hit <= last_start {
                 true -> verify_match(haystack_slice, needle_slice, first_hit, last_start),
                 false -> haystack_slice.length
@@ -95,7 +432,7 @@ public machine find_bytes(
                 );
                 transition equal {
                     true -> match_offset,
-                    false -> search_subslice(haystack_slice, needle_slice, match_offset + 1u64, last_start)
+                    false -> search_scalar(haystack_slice, needle_slice, match_offset + 1u64, last_start)
                 }
             }
         }
@@ -109,40 +446,7 @@ public machine find_last_byte(
     reaches none
     ensures result <= haystack.length
 {
-    scan_backward(haystack, target_byte, haystack.length)
-
-    machine scan_backward(
-        bytes: @[u8],
-        target: u8,
-        remaining_count: u64
-    ) -> u64
-        requires remaining_count <= bytes.length
-        reaches none
-        ensures result <= bytes.length
-        terminates by remaining_count
-    {
-        transition remaining_count > 0u64 {
-            true -> check_byte(bytes, target, remaining_count),
-            false -> bytes.length
-        }
-
-        machine check_byte(
-            bytes: @[u8],
-            target: u8,
-            remaining_count: u64
-        ) -> u64
-            requires remaining_count > 0u64 && remaining_count <= bytes.length
-            reaches none
-            ensures result <= bytes.length
-            terminates by remaining_count
-        {
-            let probe_index: u64 = remaining_count - 1u64;
-            transition bytes[probe_index] == target {
-                true -> probe_index,
-                false -> scan_backward(bytes, target, probe_index)
-            }
-        }
-    }
+    |simd_scan|::find_last_byte_simd(haystack, target_byte)
 }
 
 public machine split_once_byte<'backing>(
@@ -151,7 +455,7 @@ public machine split_once_byte<'backing>(
 ) -> SplitBytes<'backing>
     reaches none
 {
-    let split_offset: u64 = |slice_ops|::find_byte(input_bytes, delimiter, 0u64);
+    let split_offset: u64 = |simd_scan|::find_byte_simd(input_bytes, delimiter, 0u64);
     transition split_offset < input_bytes.length {
         true -> SplitBytes::Found {
                 head: @input_bytes[0u64..split_offset],

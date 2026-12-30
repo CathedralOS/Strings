@@ -1,0 +1,46 @@
+// WHATWG ISO-8859-8-I (logical Hebrew) single-byte encoding (`reaches none`, SIMD ASCII fast path).
+// Shares the byte mapping table with ISO-8859-8 while maintaining a distinct nominal domain.
+use encodings/domains.omg as encoding_domains;
+use encodings/single_byte/engine.omg as single_byte_engine;
+use encodings/single_byte/iso8859_8.omg as iso8859_8_codec;
+
+public machine validate_iso8859_8_i(
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    |single_byte_engine|::validate_table_encoding(input_bytes, |iso8859_8_codec|::iso8859_8_forward_table())
+}
+
+public machine admit_iso8859_8_i<'backing>(
+    input_bytes: @'backing [u8]
+) -> |encoding_domains|::Admitted<|encoding_domains|::EncodedBytes<'backing> in |encoding_domains|::EncodedBytes::Iso8859_8I>
+    reaches none
+{
+    let is_valid: bool8 = validate_iso8859_8_i(input_bytes);
+    let wrapped: |encoding_domains|::EncodedBytes<'backing> = |encoding_domains|::EncodedBytes { bytes: input_bytes };
+    transition is_valid {
+        true -> |encoding_domains|::Admitted::Valid { view: wrapped as + |encoding_domains|::EncodedBytes::Iso8859_8I },
+        false -> |encoding_domains|::Admitted::Invalid
+    }
+}
+
+public machine iso8859_8_i_to_utf8(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    |single_byte_engine|::decode_table_to_utf8(input_bytes, |iso8859_8_codec|::iso8859_8_forward_table(), mode, output_buffer)
+}
+
+public machine utf8_to_iso8859_8_i(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    |single_byte_engine|::encode_utf8_to_table(input_bytes, |iso8859_8_codec|::iso8859_8_reverse_table(), mode, output_buffer)
+}

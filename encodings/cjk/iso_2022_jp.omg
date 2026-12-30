@@ -1,0 +1,1131 @@
+// WHATWG ISO-2022-JP stateful 7-bit encoding (`reaches none`).
+// Handles ASCII (`ESC ( B`), JIS X 0201 Roman (`ESC ( J`), half-width Katakana (`ESC ( I`),
+// and JIS X 0208 (`ESC $ @` / `ESC $ B`).
+use encodings/cjk/tables/jis0208.omg as jis0208_table;
+use encodings/domains.omg as encoding_domains;
+use encodings/unicode/utf8.omg as utf8_codec;
+
+const REPLACEMENT_ASCII_BYTE: u8 = 63u8;
+
+data Iso2022State [copy] {
+    case Ascii;
+    case Roman;
+    case Katakana;
+    case Jis0208;
+}
+
+machine decode_jis_pair(
+    lead_byte: u8,
+    trail_byte: u8
+) -> u32
+    requires lead_byte >= 0x21u8 && lead_byte <= 0x7Eu8
+    requires trail_byte >= 0x21u8 && trail_byte <= 0x7Eu8
+    reaches none
+{
+    let pointer: u64 = (((lead_byte - 0x21u8) as u64) * 94u64) + ((trail_byte - 0x21u8) as u64);
+    |jis0208_table|::jis0208_decode_pointer(pointer)
+}
+
+machine is_iso_2022_forbidden_control(
+    byte_value: u8
+) -> bool8
+    reaches none
+{
+    byte_value == 0x0Eu8 || byte_value == 0x0Fu8 || byte_value == 0x1Bu8
+}
+
+// Returns new state when bytes[offset..offset+3] is a valid 3-byte ISO-2022-JP escape sequence.
+data EscapeMatch [copy] {
+    case Matched(next_state: Iso2022State);
+    case Invalid;
+}
+
+machine match_escape_sequence(
+    bytes: @[u8],
+    offset: u64
+) -> EscapeMatch
+    requires offset < bytes.length
+    reaches none
+{
+    let outcome: EscapeMatch = match bytes.length - offset < 3u64 {
+        true -> EscapeMatch::Invalid,
+        false -> {
+            let second_byte: u8 = bytes[offset + 1u64];
+            let third_byte: u8 = bytes[offset + 2u64];
+            match {
+                second_byte == 0x28u8 && third_byte == 0x42u8 -> EscapeMatch::Matched { next_state: Iso2022State::Ascii },
+                second_byte == 0x28u8 && third_byte == 0x4Au8 -> EscapeMatch::Matched { next_state: Iso2022State::Roman },
+                second_byte == 0x28u8 && third_byte == 0x49u8 -> EscapeMatch::Matched { next_state: Iso2022State::Katakana },
+                second_byte == 0x24u8 && (third_byte == 0x40u8 || third_byte == 0x42u8) -> EscapeMatch::Matched { next_state: Iso2022State::Jis0208 },
+                _ -> EscapeMatch::Invalid
+            }
+        }
+    };
+    outcome
+}
+
+public machine validate_iso_2022_jp(
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    scan_loop(input_bytes, 0u64, Iso2022State::Ascii)
+
+    machine scan_loop(
+        bytes: @[u8],
+        byte_offset: u64,
+        current_state: Iso2022State
+    ) -> bool8
+        requires byte_offset <= bytes.length
+        reaches none
+        terminates by bytes.length - byte_offset
+    {
+        transition byte_offset == bytes.length {
+            true -> true,
+            false -> step_validate(bytes, byte_offset, current_state)
+        }
+
+        machine step_validate(
+            bytes: @[u8],
+            byte_offset: u64,
+            current_state: Iso2022State
+        ) -> bool8
+            requires byte_offset < bytes.length
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            let first_byte: u8 = bytes[byte_offset];
+            transition first_byte == 0x1Bu8 {
+                true -> check_escape(bytes, byte_offset),
+                false -> validate_by_state(bytes, byte_offset, current_state, first_byte)
+            }
+        }
+
+        machine check_escape(
+            bytes: @[u8],
+            byte_offset: u64
+        ) -> bool8
+            requires byte_offset < bytes.length
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            let esc: EscapeMatch = match_escape_sequence(bytes, byte_offset);
+            transition esc {
+                EscapeMatch::Matched { next_state } -> advance_escape(bytes, byte_offset, next_state),
+                EscapeMatch::Invalid -> false
+            }
+        }
+
+        machine advance_escape(
+            bytes: @[u8],
+            byte_offset: u64,
+            next_state: Iso2022State
+        ) -> bool8
+            requires byte_offset < bytes.length
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            transition bytes.length - byte_offset >= 3u64 {
+                true -> scan_loop(bytes, byte_offset + 3u64, next_state),
+                false -> false
+            }
+        }
+
+        machine validate_by_state(
+            bytes: @[u8],
+            byte_offset: u64,
+            current_state: Iso2022State,
+            first_byte: u8
+        ) -> bool8
+            requires byte_offset < bytes.length
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            transition current_state {
+                Iso2022State::Ascii -> validate_single_ascii(bytes, byte_offset, current_state, first_byte),
+                Iso2022State::Roman -> validate_single_ascii(bytes, byte_offset, current_state, first_byte),
+                Iso2022State::Katakana -> validate_katakana(bytes, byte_offset, first_byte),
+                Iso2022State::Jis0208 -> validate_jis(bytes, byte_offset, first_byte)
+            }
+        }
+
+        machine validate_single_ascii(
+            bytes: @[u8],
+            byte_offset: u64,
+            current_state: Iso2022State,
+            first_byte: u8
+        ) -> bool8
+            requires byte_offset < bytes.length
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            let forbidden: bool8 = is_iso_2022_forbidden_control(first_byte);
+            transition first_byte <= 0x7Fu8 && !forbidden {
+                true -> scan_loop(bytes, byte_offset + 1u64, current_state),
+                false -> false
+            }
+        }
+
+        machine validate_katakana(
+            bytes: @[u8],
+            byte_offset: u64,
+            first_byte: u8
+        ) -> bool8
+            requires byte_offset < bytes.length
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            transition first_byte >= 0x21u8 && first_byte <= 0x5Fu8 {
+                true -> scan_loop(bytes, byte_offset + 1u64, Iso2022State::Katakana),
+                false -> false
+            }
+        }
+
+        machine validate_jis(
+            bytes: @[u8],
+            byte_offset: u64,
+            lead_byte: u8
+        ) -> bool8
+            requires byte_offset < bytes.length
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            transition lead_byte >= 0x21u8 && lead_byte <= 0x7Eu8 && bytes.length - byte_offset >= 2u64 {
+                true -> validate_jis_trail(bytes, byte_offset, lead_byte, bytes[byte_offset + 1u64]),
+                false -> false
+            }
+        }
+
+        machine validate_jis_trail(
+            bytes: @[u8],
+            byte_offset: u64,
+            lead_byte: u8,
+            trail_byte: u8
+        ) -> bool8
+            requires bytes.length >= 2u64 && byte_offset <= bytes.length - 2u64
+            requires lead_byte >= 0x21u8 && lead_byte <= 0x7Eu8
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            transition trail_byte >= 0x21u8 && trail_byte <= 0x7Eu8 {
+                true -> validate_jis_mapped(bytes, byte_offset, lead_byte, trail_byte),
+                false -> false
+            }
+        }
+
+        machine validate_jis_mapped(
+            bytes: @[u8],
+            byte_offset: u64,
+            lead_byte: u8,
+            trail_byte: u8
+        ) -> bool8
+            requires bytes.length >= 2u64 && byte_offset <= bytes.length - 2u64
+            requires lead_byte >= 0x21u8 && lead_byte <= 0x7Eu8 && trail_byte >= 0x21u8 && trail_byte <= 0x7Eu8
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            let scalar: u32 = decode_jis_pair(lead_byte, trail_byte);
+            transition scalar != 0u32 {
+                true -> scan_loop(bytes, byte_offset + 2u64, Iso2022State::Jis0208),
+                false -> false
+            }
+        }
+    }
+}
+
+public machine admit_iso_2022_jp<'backing>(
+    input_bytes: @'backing [u8]
+) -> |encoding_domains|::AdmittedIso2022Jp<'backing>
+    reaches none
+{
+    let is_valid: bool8 = validate_iso_2022_jp(input_bytes);
+    let wrapped: |encoding_domains|::EncodedBytes<'backing> = |encoding_domains|::EncodedBytes { bytes: input_bytes };
+    transition is_valid {
+        true -> |encoding_domains|::AdmittedIso2022Jp::Valid {
+                view: wrapped as + |encoding_domains|::EncodedBytes::Iso2022Jp
+            },
+        false -> |encoding_domains|::AdmittedIso2022Jp::Invalid
+    }
+}
+
+public machine iso_2022_jp_to_utf8(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    decode_loop(input_bytes, 0u64, Iso2022State::Ascii, mode, output_buffer, 0u64, false)
+
+    machine emit_scalar(
+        bytes: @[u8],
+        next_input_offset: u64,
+        next_state: Iso2022State,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8,
+        scalar_value: u32
+    ) -> |encoding_domains|::TranscodeResult
+        requires next_input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - next_input_offset
+    {
+        let total_capacity: u64 = destination.length;
+        let encoded: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(scalar_value, @mutable destination[written_length..total_capacity]);
+        transition encoded {
+            |utf8_codec|::EncodeScalarResult::Ok { length } ->
+                continue_if_valid(bytes, next_input_offset, next_state, transcode_mode, destination, written_length, total_capacity, length, had_replacements),
+            |utf8_codec|::EncodeScalarResult::BufferTooSmall -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+            |utf8_codec|::EncodeScalarResult::InvalidScalar -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: next_input_offset }
+        }
+
+        machine continue_if_valid(
+            bytes: @[u8],
+            next_input_offset: u64,
+            next_state: Iso2022State,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            total_capacity: u64,
+            added_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length <= destination.length
+            requires total_capacity == destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition added_length <= total_capacity - written_length {
+                true -> decode_loop(bytes, next_input_offset, next_state, transcode_mode, destination, written_length + added_length, had_replacements),
+                false -> |encoding_domains|::TranscodeResult::BufferTooSmall
+            }
+        }
+    }
+
+    machine decode_loop(
+        bytes: @[u8],
+        input_offset: u64,
+        current_state: Iso2022State,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> |encoding_domains|::TranscodeResult
+        requires input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - input_offset
+    {
+        transition input_offset == bytes.length {
+            true -> |encoding_domains|::TranscodeResult::Ok {
+                    written_length: written_length,
+                    had_replacements: had_replacements
+                },
+            false -> step_decode(bytes, input_offset, current_state, transcode_mode, destination, written_length, had_replacements)
+        }
+
+        machine step_decode(
+            bytes: @[u8],
+            input_offset: u64,
+            current_state: Iso2022State,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let first_byte: u8 = bytes[input_offset];
+            transition first_byte == 0x1Bu8 {
+                true -> handle_escape(bytes, input_offset, current_state, transcode_mode, destination, written_length, had_replacements),
+                false -> decode_by_state(bytes, input_offset, current_state, transcode_mode, destination, written_length, had_replacements, first_byte)
+            }
+        }
+
+        machine handle_escape(
+            bytes: @[u8],
+            input_offset: u64,
+            current_state: Iso2022State,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let esc: EscapeMatch = match_escape_sequence(bytes, input_offset);
+            transition esc {
+                EscapeMatch::Matched { next_state } ->
+                    advance_escape(bytes, input_offset, next_state, transcode_mode, destination, written_length, had_replacements),
+                EscapeMatch::Invalid -> handle_invalid(bytes, input_offset, 1u64, current_state, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine advance_escape(
+            bytes: @[u8],
+            input_offset: u64,
+            next_state: Iso2022State,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition bytes.length - input_offset >= 3u64 {
+                true -> decode_loop(bytes, input_offset + 3u64, next_state, transcode_mode, destination, written_length, had_replacements),
+                false -> handle_invalid(bytes, input_offset, 1u64, next_state, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine decode_by_state(
+            bytes: @[u8],
+            input_offset: u64,
+            current_state: Iso2022State,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            first_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition current_state {
+                Iso2022State::Ascii -> decode_ascii_byte(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, first_byte),
+                Iso2022State::Roman -> decode_roman_byte(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, first_byte),
+                Iso2022State::Katakana -> decode_katakana_byte(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, first_byte),
+                Iso2022State::Jis0208 -> decode_jis_lead(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, first_byte)
+            }
+        }
+
+        machine decode_ascii_byte(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            first_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let forbidden: bool8 = is_iso_2022_forbidden_control(first_byte);
+            transition first_byte <= 0x7Fu8 && !forbidden {
+                true ->
+                    emit_scalar(
+                        bytes,
+                        input_offset + 1u64,
+                        Iso2022State::Ascii,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        had_replacements,
+                        first_byte as u32
+                    ),
+                false -> handle_invalid(bytes, input_offset, 1u64, Iso2022State::Ascii, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine decode_roman_byte(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            first_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let forbidden: bool8 = is_iso_2022_forbidden_control(first_byte);
+            let roman_scalar: u32 = match {
+                first_byte == 0x5Cu8 -> 0x00A5u32,
+                first_byte == 0x7Eu8 -> 0x203Eu32,
+                _ -> first_byte as u32
+            };
+            transition first_byte <= 0x7Fu8 && !forbidden {
+                true ->
+                    emit_scalar(bytes, input_offset + 1u64, Iso2022State::Roman, transcode_mode, destination, written_length, had_replacements, roman_scalar),
+                false -> handle_invalid(bytes, input_offset, 1u64, Iso2022State::Roman, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine decode_katakana_byte(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            first_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition first_byte >= 0x21u8 && first_byte <= 0x5Fu8 {
+                true ->
+                    emit_scalar(
+                        bytes,
+                        input_offset + 1u64,
+                        Iso2022State::Katakana,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        had_replacements,
+                        0xFF61u32 + ((first_byte - 0x21u8) as u32)
+                    ),
+                false -> handle_invalid(bytes, input_offset, 1u64, Iso2022State::Katakana, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine decode_jis_lead(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            lead_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition lead_byte >= 0x21u8 && lead_byte <= 0x7Eu8 && bytes.length - input_offset >= 2u64 {
+                true ->
+                    decode_jis_trail(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, bytes[input_offset + 1u64]),
+                false -> handle_invalid(bytes, input_offset, 1u64, Iso2022State::Jis0208, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine decode_jis_trail(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            lead_byte: u8,
+            trail_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires bytes.length >= 2u64 && input_offset <= bytes.length - 2u64 && written_length <= destination.length
+            requires lead_byte >= 0x21u8 && lead_byte <= 0x7Eu8
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition trail_byte >= 0x21u8 && trail_byte <= 0x7Eu8 {
+                true -> emit_jis_mapped(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, trail_byte),
+                false -> handle_invalid(bytes, input_offset, 1u64, Iso2022State::Jis0208, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine emit_jis_mapped(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            lead_byte: u8,
+            trail_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires bytes.length >= 2u64 && input_offset <= bytes.length - 2u64 && written_length <= destination.length
+            requires lead_byte >= 0x21u8 && lead_byte <= 0x7Eu8 && trail_byte >= 0x21u8 && trail_byte <= 0x7Eu8
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let scalar_value: u32 = decode_jis_pair(lead_byte, trail_byte);
+            transition scalar_value != 0u32 {
+                true ->
+                    emit_scalar(bytes, input_offset + 2u64, Iso2022State::Jis0208, transcode_mode, destination, written_length, had_replacements, scalar_value),
+                false -> handle_invalid(bytes, input_offset, 2u64, Iso2022State::Jis0208, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine handle_invalid(
+            bytes: @[u8],
+            input_offset: u64,
+            step: u64,
+            next_state: Iso2022State,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && step > 0u64 && step <= bytes.length - input_offset
+            requires written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition transcode_mode {
+                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                |encoding_domains|::TranscodeMode::Lossy ->
+                    emit_scalar(
+                        bytes,
+                        input_offset + step,
+                        next_state,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        true,
+                        |utf8_codec|::UNICODE_REPLACEMENT_SCALAR
+                    )
+            }
+        }
+    }
+}
+
+public machine utf8_to_iso_2022_jp(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    encode_loop(input_bytes, 0u64, Iso2022State::Ascii, mode, output_buffer, 0u64, false)
+
+    machine write_escape_and_single(
+        bytes: @[u8],
+        next_input_offset: u64,
+        current_state: Iso2022State,
+        target_state: Iso2022State,
+        escape_third_byte: u8,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8,
+        output_byte: u8
+    ) -> |encoding_domains|::TranscodeResult
+        requires next_input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - next_input_offset
+    {
+        let already_in_state: bool8 = match target_state {
+            Iso2022State::Ascii -> current_state in Iso2022State::Ascii,
+            Iso2022State::Roman -> current_state in Iso2022State::Roman,
+            Iso2022State::Katakana -> current_state in Iso2022State::Katakana,
+            Iso2022State::Jis0208 -> current_state in Iso2022State::Jis0208
+        };
+        let needed_bytes: u64 = match already_in_state {
+            true -> 1u64,
+            false -> 4u64
+        };
+        transition destination.length - written_length < needed_bytes {
+            true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+            false ->
+                commit_single(
+                    bytes,
+                    next_input_offset,
+                    already_in_state,
+                    target_state,
+                    escape_third_byte,
+                    transcode_mode,
+                    destination,
+                    written_length,
+                    had_replacements,
+                    output_byte
+                )
+        }
+
+        machine commit_single(
+            bytes: @[u8],
+            next_input_offset: u64,
+            already_in_state: bool8,
+            target_state: Iso2022State,
+            escape_third_byte: u8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            output_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition already_in_state {
+                true -> write_just_one(bytes, next_input_offset, target_state, transcode_mode, destination, written_length, had_replacements, output_byte),
+                false ->
+                    write_esc_then_one(
+                        bytes,
+                        next_input_offset,
+                        target_state,
+                        escape_third_byte,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        had_replacements,
+                        output_byte
+                    )
+            }
+        }
+
+        machine write_just_one(
+            bytes: @[u8],
+            next_input_offset: u64,
+            target_state: Iso2022State,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            output_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition destination.length - written_length < 1u64 {
+                true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+                false -> commit_one(bytes, next_input_offset, target_state, transcode_mode, destination, written_length, had_replacements, output_byte)
+            }
+
+            machine commit_one(
+                bytes: @[u8],
+                next_input_offset: u64,
+                target_state: Iso2022State,
+                transcode_mode: |encoding_domains|::TranscodeMode,
+                destination: @mutable [u8],
+                written_length: u64,
+                had_replacements: bool8,
+                output_byte: u8
+            ) -> |encoding_domains|::TranscodeResult
+                requires next_input_offset <= bytes.length && written_length < destination.length
+                reaches none
+                terminates by bytes.length - next_input_offset
+            {
+                destination[written_length] = output_byte;
+                encode_loop(bytes, next_input_offset, target_state, transcode_mode, destination, written_length + 1u64, had_replacements)
+            }
+        }
+
+        machine write_esc_then_one(
+            bytes: @[u8],
+            next_input_offset: u64,
+            target_state: Iso2022State,
+            escape_third_byte: u8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            output_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition destination.length - written_length < 4u64 {
+                true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+                false ->
+                    commit_four(
+                        bytes,
+                        next_input_offset,
+                        target_state,
+                        escape_third_byte,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        had_replacements,
+                        output_byte
+                    )
+            }
+
+            machine commit_four(
+                bytes: @[u8],
+                next_input_offset: u64,
+                target_state: Iso2022State,
+                escape_third_byte: u8,
+                transcode_mode: |encoding_domains|::TranscodeMode,
+                destination: @mutable [u8],
+                written_length: u64,
+                had_replacements: bool8,
+                output_byte: u8
+            ) -> |encoding_domains|::TranscodeResult
+                requires next_input_offset <= bytes.length && destination.length >= 4u64 && written_length <= destination.length - 4u64
+                reaches none
+                terminates by bytes.length - next_input_offset
+            {
+                destination[written_length] = 0x1Bu8;
+                destination[written_length + 1u64] = 0x28u8;
+                destination[written_length + 2u64] = escape_third_byte;
+                destination[written_length + 3u64] = output_byte;
+                encode_loop(bytes, next_input_offset, target_state, transcode_mode, destination, written_length + 4u64, had_replacements)
+            }
+        }
+    }
+
+    machine write_jis_pair(
+        bytes: @[u8],
+        next_input_offset: u64,
+        current_state: Iso2022State,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8,
+        lead_byte: u8,
+        trail_byte: u8
+    ) -> |encoding_domains|::TranscodeResult
+        requires next_input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - next_input_offset
+    {
+        transition current_state in Iso2022State::Jis0208 {
+            true -> write_two(bytes, next_input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, trail_byte),
+            false -> write_esc_and_two(bytes, next_input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, trail_byte)
+        }
+
+        machine write_two(
+            bytes: @[u8],
+            next_input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            lead_byte: u8,
+            trail_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition destination.length - written_length < 2u64 {
+                true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+                false -> commit_two(bytes, next_input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, trail_byte)
+            }
+
+            machine commit_two(
+                bytes: @[u8],
+                next_input_offset: u64,
+                transcode_mode: |encoding_domains|::TranscodeMode,
+                destination: @mutable [u8],
+                written_length: u64,
+                had_replacements: bool8,
+                lead_byte: u8,
+                trail_byte: u8
+            ) -> |encoding_domains|::TranscodeResult
+                requires next_input_offset <= bytes.length && destination.length >= 2u64 && written_length <= destination.length - 2u64
+                reaches none
+                terminates by bytes.length - next_input_offset
+            {
+                destination[written_length] = lead_byte;
+                destination[written_length + 1u64] = trail_byte;
+                encode_loop(bytes, next_input_offset, Iso2022State::Jis0208, transcode_mode, destination, written_length + 2u64, had_replacements)
+            }
+        }
+
+        machine write_esc_and_two(
+            bytes: @[u8],
+            next_input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            lead_byte: u8,
+            trail_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition destination.length - written_length < 5u64 {
+                true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+                false -> commit_five(bytes, next_input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, trail_byte)
+            }
+
+            machine commit_five(
+                bytes: @[u8],
+                next_input_offset: u64,
+                transcode_mode: |encoding_domains|::TranscodeMode,
+                destination: @mutable [u8],
+                written_length: u64,
+                had_replacements: bool8,
+                lead_byte: u8,
+                trail_byte: u8
+            ) -> |encoding_domains|::TranscodeResult
+                requires next_input_offset <= bytes.length && destination.length >= 5u64 && written_length <= destination.length - 5u64
+                reaches none
+                terminates by bytes.length - next_input_offset
+            {
+                destination[written_length] = 0x1Bu8;
+                destination[written_length + 1u64] = 0x24u8;
+                destination[written_length + 2u64] = 0x42u8;
+                destination[written_length + 3u64] = lead_byte;
+                destination[written_length + 4u64] = trail_byte;
+                encode_loop(bytes, next_input_offset, Iso2022State::Jis0208, transcode_mode, destination, written_length + 5u64, had_replacements)
+            }
+        }
+    }
+
+    machine finish_stream(
+        current_state: Iso2022State,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> |encoding_domains|::TranscodeResult
+        requires written_length <= destination.length
+        reaches none
+    {
+        transition current_state in Iso2022State::Ascii {
+            true -> |encoding_domains|::TranscodeResult::Ok {
+                    written_length: written_length,
+                    had_replacements: had_replacements
+                },
+            false -> emit_final_ascii_escape(destination, written_length, had_replacements)
+        }
+
+        machine emit_final_ascii_escape(
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires written_length <= destination.length
+            reaches none
+        {
+            transition destination.length - written_length < 3u64 {
+                true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+                false -> commit_final_escape(destination, written_length, had_replacements)
+            }
+
+            machine commit_final_escape(
+                destination: @mutable [u8],
+                written_length: u64,
+                had_replacements: bool8
+            ) -> |encoding_domains|::TranscodeResult
+                requires destination.length >= 3u64 && written_length <= destination.length - 3u64
+                reaches none
+            {
+                destination[written_length] = 0x1Bu8;
+                destination[written_length + 1u64] = 0x28u8;
+                destination[written_length + 2u64] = 0x42u8;
+                |encoding_domains|::TranscodeResult::Ok {
+                    written_length: written_length + 3u64,
+                    had_replacements: had_replacements
+                }
+            }
+        }
+    }
+
+    machine encode_loop(
+        bytes: @[u8],
+        input_offset: u64,
+        current_state: Iso2022State,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> |encoding_domains|::TranscodeResult
+        requires input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - input_offset
+    {
+        transition input_offset == bytes.length {
+            true -> finish_stream(current_state, destination, written_length, had_replacements),
+            false -> step_encode(bytes, input_offset, current_state, transcode_mode, destination, written_length, had_replacements)
+        }
+
+        machine step_encode(
+            bytes: @[u8],
+            input_offset: u64,
+            current_state: Iso2022State,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let decoded: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(bytes, input_offset);
+            transition decoded {
+                |utf8_codec|::DecodeScalarResult::Ok { scalar_value, byte_length } ->
+                    encode_scalar(bytes, input_offset, current_state, transcode_mode, destination, written_length, had_replacements, scalar_value, byte_length),
+                |utf8_codec|::DecodeScalarResult::EndOfInput -> finish_stream(current_state, destination, written_length, had_replacements),
+                |utf8_codec|::DecodeScalarResult::InvalidSequence { byte_length } ->
+                    handle_invalid(bytes, input_offset, byte_length, current_state, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine encode_scalar(
+            bytes: @[u8],
+            input_offset: u64,
+            current_state: Iso2022State,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            scalar_value: u32,
+            byte_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let step: u64 = match byte_length > 0u64 && byte_length <= bytes.length - input_offset {
+                true -> byte_length,
+                false -> 1u64
+            };
+            transition {
+                scalar_value == 0x0Eu32 || scalar_value == 0x0Fu32 || scalar_value == 0x1Bu32 ->
+                    handle_unmappable(bytes, input_offset, step, current_state, transcode_mode, destination, written_length),
+                scalar_value <= 0x7Fu32 ->
+                    write_escape_and_single(
+                        bytes,
+                        input_offset + step,
+                        current_state,
+                        Iso2022State::Ascii,
+                        0x42u8,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        had_replacements,
+                        scalar_value as u8
+                    ),
+                scalar_value == 0x00A5u32 ->
+                    write_escape_and_single(
+                        bytes,
+                        input_offset + step,
+                        current_state,
+                        Iso2022State::Roman,
+                        0x4Au8,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        had_replacements,
+                        0x5Cu8
+                    ),
+                scalar_value == 0x203Eu32 ->
+                    write_escape_and_single(
+                        bytes,
+                        input_offset + step,
+                        current_state,
+                        Iso2022State::Roman,
+                        0x4Au8,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        had_replacements,
+                        0x7Eu8
+                    ),
+                _ -> encode_jis_scalar(bytes, input_offset, step, current_state, transcode_mode, destination, written_length, had_replacements, scalar_value)
+            }
+        }
+
+        machine encode_jis_scalar(
+            bytes: @[u8],
+            input_offset: u64,
+            step: u64,
+            current_state: Iso2022State,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            scalar_value: u32
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && step > 0u64 && step <= bytes.length - input_offset
+            requires written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let mapped_scalar: u32 = match {
+                scalar_value == 0x2212u32 -> 0xFF0Du32,
+                scalar_value >= 0xFF61u32 && scalar_value <= 0xFF9Fu32 -> |jis0208_table|::iso_2022_jp_katakana_decode((scalar_value - 0xFF61u32) as u64),
+                _ -> scalar_value
+            };
+            let pointer: u32 = |jis0208_table|::jis0208_encode_scalar(mapped_scalar);
+            transition pointer < 8836u32 {
+                true ->
+                    write_jis_pair(
+                        bytes,
+                        input_offset + step,
+                        current_state,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        had_replacements,
+                        (0x21u32 + (pointer / 94u32)) as u8,
+                        (0x21u32 + (pointer % 94u32)) as u8
+                    ),
+                false -> handle_unmappable(bytes, input_offset, step, current_state, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine handle_unmappable(
+            bytes: @[u8],
+            input_offset: u64,
+            step: u64,
+            current_state: Iso2022State,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && step > 0u64 && step <= bytes.length - input_offset
+            requires written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition transcode_mode {
+                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                |encoding_domains|::TranscodeMode::Lossy ->
+                    write_escape_and_single(
+                        bytes,
+                        input_offset + step,
+                        current_state,
+                        Iso2022State::Ascii,
+                        0x42u8,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        true,
+                        REPLACEMENT_ASCII_BYTE
+                    )
+            }
+        }
+
+        machine handle_invalid(
+            bytes: @[u8],
+            input_offset: u64,
+            byte_length: u64,
+            current_state: Iso2022State,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let step: u64 = match byte_length > 0u64 && byte_length <= bytes.length - input_offset {
+                true -> byte_length,
+                false -> 1u64
+            };
+            transition transcode_mode {
+                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                |encoding_domains|::TranscodeMode::Lossy ->
+                    write_escape_and_single(
+                        bytes,
+                        input_offset + step,
+                        current_state,
+                        Iso2022State::Ascii,
+                        0x42u8,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        true,
+                        REPLACEMENT_ASCII_BYTE
+                    )
+            }
+        }
+    }
+}

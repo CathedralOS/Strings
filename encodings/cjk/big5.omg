@@ -1,0 +1,766 @@
+// WHATWG Big5 validation and SIMD-accelerated bidirectional UTF-8 transcoding (`reaches none`).
+// Backed by official WHATWG index-big5 (19,782 entries, including Plane 2 up to U+2F9D4)
+// and the four WHATWG two-scalar Big5 decode pointers (1133, 1135, 1164, 1166).
+use {omega}/language/core/collections/slice.omg as slice_ops;
+use encodings/cjk/tables/big5.omg as big5_table;
+use encodings/domains.omg as encoding_domains;
+use encodings/unicode/utf8.omg as utf8_codec;
+use operations/simd_scan.omg;
+
+const REPLACEMENT_ASCII_BYTE: u8 = 63u8;
+
+machine big5_pointer_from_pair(
+    lead_byte: u8,
+    trail_byte: u8
+) -> u64
+    requires lead_byte >= 0x81u8 && lead_byte <= 0xFEu8
+    requires (trail_byte >= 0x40u8 && trail_byte <= 0x7Eu8) || (trail_byte >= 0xA1u8 && trail_byte <= 0xFEu8)
+    reaches none
+{
+    let trail_offset: u64 = match trail_byte < 0x7Fu8 {
+        true -> (trail_byte - 0x40u8) as u64,
+        false -> (trail_byte - 0x62u8) as u64
+    };
+    (((lead_byte - 0x81u8) as u64) * 157u64) + trail_offset
+}
+
+machine is_big5_two_scalar_pointer(
+    pointer: u64
+) -> bool8
+    reaches none
+{
+    pointer == 1133u64 || pointer == 1135u64 || pointer == 1164u64 || pointer == 1166u64
+}
+
+public machine validate_big5(
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    scan_loop(input_bytes, 0u64)
+
+    machine scan_loop(
+        bytes: @[u8],
+        byte_offset: u64
+    ) -> bool8
+        requires byte_offset <= bytes.length
+        reaches none
+        terminates by bytes.length - byte_offset
+    {
+        let next_high: u64 = |simd_scan|::first_non_ascii(bytes, byte_offset);
+        transition next_high < bytes.length {
+            true -> step_validate(bytes, next_high),
+            false -> true
+        }
+
+        machine step_validate(
+            bytes: @[u8],
+            byte_offset: u64
+        ) -> bool8
+            requires byte_offset < bytes.length
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            let first_byte: u8 = bytes[byte_offset];
+            transition {
+                first_byte <= 0x7Fu8 -> scan_loop(bytes, byte_offset + 1u64),
+                first_byte >= 0x81u8 && first_byte <= 0xFEu8 -> check_pair(bytes, byte_offset, first_byte),
+                _ -> false
+            }
+        }
+
+        machine check_pair(
+            bytes: @[u8],
+            byte_offset: u64,
+            lead_byte: u8
+        ) -> bool8
+            requires byte_offset < bytes.length && lead_byte >= 0x81u8 && lead_byte <= 0xFEu8
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            transition bytes.length - byte_offset < 2u64 {
+                true -> false,
+                false -> verify_trail(bytes, byte_offset, lead_byte, bytes[byte_offset + 1u64])
+            }
+        }
+
+        machine verify_trail(
+            bytes: @[u8],
+            byte_offset: u64,
+            lead_byte: u8,
+            trail_byte: u8
+        ) -> bool8
+            requires bytes.length >= 2u64 && byte_offset <= bytes.length - 2u64
+            requires lead_byte >= 0x81u8 && lead_byte <= 0xFEu8
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            transition (trail_byte >= 0x40u8 && trail_byte <= 0x7Eu8) || (trail_byte >= 0xA1u8 && trail_byte <= 0xFEu8) {
+                true -> verify_mapped(bytes, byte_offset, lead_byte, trail_byte),
+                false -> false
+            }
+        }
+
+        machine verify_mapped(
+            bytes: @[u8],
+            byte_offset: u64,
+            lead_byte: u8,
+            trail_byte: u8
+        ) -> bool8
+            requires bytes.length >= 2u64 && byte_offset <= bytes.length - 2u64
+            requires lead_byte >= 0x81u8 && lead_byte <= 0xFEu8
+            requires (trail_byte >= 0x40u8 && trail_byte <= 0x7Eu8) || (trail_byte >= 0xA1u8 && trail_byte <= 0xFEu8)
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            let pointer: u64 = big5_pointer_from_pair(lead_byte, trail_byte);
+            let is_two_scalar: bool8 = is_big5_two_scalar_pointer(pointer);
+            let scalar: u32 = |big5_table|::big5_decode_pointer(pointer);
+            transition is_two_scalar || scalar != 0u32 {
+                true -> scan_loop(bytes, byte_offset + 2u64),
+                false -> false
+            }
+        }
+    }
+}
+
+public machine admit_big5<'backing>(
+    input_bytes: @'backing [u8]
+) -> |encoding_domains|::AdmittedBig5<'backing>
+    reaches none
+{
+    let is_valid: bool8 = validate_big5(input_bytes);
+    let wrapped: |encoding_domains|::EncodedBytes<'backing> = |encoding_domains|::EncodedBytes { bytes: input_bytes };
+    transition is_valid {
+        true -> |encoding_domains|::AdmittedBig5::Valid { view: wrapped as + |encoding_domains|::EncodedBytes::Big5 },
+        false -> |encoding_domains|::AdmittedBig5::Invalid
+    }
+}
+
+public machine big5_to_utf8(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    decode_loop(input_bytes, 0u64, mode, output_buffer, 0u64, false)
+
+    machine emit_scalar(
+        bytes: @[u8],
+        next_input_offset: u64,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8,
+        scalar_value: u32
+    ) -> |encoding_domains|::TranscodeResult
+        requires next_input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - next_input_offset
+    {
+        let total_capacity: u64 = destination.length;
+        let encoded: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(scalar_value, @mutable destination[written_length..total_capacity]);
+        transition encoded {
+            |utf8_codec|::EncodeScalarResult::Ok { length } ->
+                continue_if_valid(bytes, next_input_offset, transcode_mode, destination, written_length, total_capacity, length, had_replacements),
+            |utf8_codec|::EncodeScalarResult::BufferTooSmall -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+            |utf8_codec|::EncodeScalarResult::InvalidScalar -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: next_input_offset }
+        }
+
+        machine continue_if_valid(
+            bytes: @[u8],
+            next_input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            total_capacity: u64,
+            added_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length <= destination.length
+            requires total_capacity == destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition added_length <= total_capacity - written_length {
+                true -> decode_loop(bytes, next_input_offset, transcode_mode, destination, written_length + added_length, had_replacements),
+                false -> |encoding_domains|::TranscodeResult::BufferTooSmall
+            }
+        }
+    }
+
+    machine emit_two_scalars(
+        bytes: @[u8],
+        next_input_offset: u64,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8,
+        first_scalar: u32,
+        second_scalar: u32
+    ) -> |encoding_domains|::TranscodeResult
+        requires next_input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - next_input_offset
+    {
+        let total_capacity: u64 = destination.length;
+        let first_encoded: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(
+            first_scalar,
+            @mutable destination[written_length..total_capacity]
+        );
+        transition first_encoded {
+            |utf8_codec|::EncodeScalarResult::Ok { length } ->
+                emit_second(bytes, next_input_offset, transcode_mode, destination, written_length, total_capacity, length, had_replacements, second_scalar),
+            |utf8_codec|::EncodeScalarResult::BufferTooSmall -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+            |utf8_codec|::EncodeScalarResult::InvalidScalar -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: next_input_offset }
+        }
+
+        machine emit_second(
+            bytes: @[u8],
+            next_input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            total_capacity: u64,
+            first_length: u64,
+            had_replacements: bool8,
+            second_scalar: u32
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length <= destination.length
+            requires total_capacity == destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition first_length <= total_capacity - written_length {
+                true -> emit_scalar(bytes, next_input_offset, transcode_mode, destination, written_length + first_length, had_replacements, second_scalar),
+                false -> |encoding_domains|::TranscodeResult::BufferTooSmall
+            }
+        }
+    }
+
+    machine decode_loop(
+        bytes: @[u8],
+        input_offset: u64,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> |encoding_domains|::TranscodeResult
+        requires input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - input_offset
+    {
+        transition input_offset == bytes.length {
+            true -> |encoding_domains|::TranscodeResult::Ok {
+                    written_length: written_length,
+                    had_replacements: had_replacements
+                },
+            false -> bulk_ascii_or_decode(bytes, input_offset, transcode_mode, destination, written_length, had_replacements)
+        }
+
+        machine bulk_ascii_or_decode(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let non_ascii_offset: u64 = |simd_scan|::first_non_ascii(bytes, input_offset);
+            let ascii_run: u64 = non_ascii_offset - input_offset;
+            transition ascii_run > 0u64 {
+                true -> copy_ascii_run(bytes, input_offset, non_ascii_offset, ascii_run, transcode_mode, destination, written_length, had_replacements),
+                false -> step_decode(bytes, input_offset, transcode_mode, destination, written_length, had_replacements)
+            }
+        }
+
+        machine copy_ascii_run(
+            bytes: @[u8],
+            input_offset: u64,
+            non_ascii_offset: u64,
+            ascii_run: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < non_ascii_offset && non_ascii_offset <= bytes.length
+            requires ascii_run == non_ascii_offset - input_offset && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition ascii_run > destination.length - written_length {
+                true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+                false -> commit_ascii_run(bytes, input_offset, non_ascii_offset, ascii_run, transcode_mode, destination, written_length, had_replacements)
+            }
+        }
+
+        machine commit_ascii_run(
+            bytes: @[u8],
+            input_offset: u64,
+            non_ascii_offset: u64,
+            ascii_run: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < non_ascii_offset && non_ascii_offset <= bytes.length
+            requires ascii_run == non_ascii_offset - input_offset && written_length <= destination.length
+            requires ascii_run <= destination.length - written_length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            _ = |slice_ops|::copy_bytes_range(bytes, destination, input_offset, written_length, ascii_run);
+            decode_loop(bytes, non_ascii_offset, transcode_mode, destination, written_length + ascii_run, had_replacements)
+        }
+
+        machine step_decode(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let first_byte: u8 = bytes[input_offset];
+            transition {
+                first_byte <= 0x7Fu8 ->
+                    emit_scalar(bytes, input_offset + 1u64, transcode_mode, destination, written_length, had_replacements, first_byte as u32),
+                first_byte >= 0x81u8 && first_byte <= 0xFEu8 ->
+                    decode_lead(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, first_byte),
+                _ -> handle_invalid(bytes, input_offset, 1u64, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine decode_lead(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            lead_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            requires lead_byte >= 0x81u8 && lead_byte <= 0xFEu8
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition bytes.length - input_offset < 2u64 {
+                true -> handle_invalid(bytes, input_offset, 1u64, transcode_mode, destination, written_length),
+                false -> decode_pair(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, bytes[input_offset + 1u64])
+            }
+        }
+
+        machine decode_pair(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            lead_byte: u8,
+            trail_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires bytes.length >= 2u64 && input_offset <= bytes.length - 2u64 && written_length <= destination.length
+            requires lead_byte >= 0x81u8 && lead_byte <= 0xFEu8
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let bad_step: u64 = match trail_byte <= 0x7Fu8 {
+                true -> 1u64,
+                false -> 2u64
+            };
+            transition (trail_byte >= 0x40u8 && trail_byte <= 0x7Eu8) || (trail_byte >= 0xA1u8 && trail_byte <= 0xFEu8) {
+                true -> emit_pointer(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, trail_byte),
+                false -> handle_invalid(bytes, input_offset, bad_step, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine emit_pointer(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            lead_byte: u8,
+            trail_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires bytes.length >= 2u64 && input_offset <= bytes.length - 2u64 && written_length <= destination.length
+            requires lead_byte >= 0x81u8 && lead_byte <= 0xFEu8
+            requires (trail_byte >= 0x40u8 && trail_byte <= 0x7Eu8) || (trail_byte >= 0xA1u8 && trail_byte <= 0xFEu8)
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let pointer: u64 = big5_pointer_from_pair(lead_byte, trail_byte);
+            transition pointer {
+                1133u64 -> emit_two_scalars(bytes, input_offset + 2u64, transcode_mode, destination, written_length, had_replacements, 0x00CAu32, 0x0304u32),
+                1135u64 -> emit_two_scalars(bytes, input_offset + 2u64, transcode_mode, destination, written_length, had_replacements, 0x00CAu32, 0x030Cu32),
+                1164u64 -> emit_two_scalars(bytes, input_offset + 2u64, transcode_mode, destination, written_length, had_replacements, 0x00EAu32, 0x0304u32),
+                1166u64 -> emit_two_scalars(bytes, input_offset + 2u64, transcode_mode, destination, written_length, had_replacements, 0x00EAu32, 0x030Cu32),
+                _ -> emit_single_pointer(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, pointer, trail_byte)
+            }
+        }
+
+        machine emit_single_pointer(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            pointer: u64,
+            trail_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires bytes.length >= 2u64 && input_offset <= bytes.length - 2u64 && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let scalar_value: u32 = |big5_table|::big5_decode_pointer(pointer);
+            let bad_step: u64 = match trail_byte <= 0x7Fu8 {
+                true -> 1u64,
+                false -> 2u64
+            };
+            transition scalar_value != 0u32 {
+                true -> emit_scalar(bytes, input_offset + 2u64, transcode_mode, destination, written_length, had_replacements, scalar_value),
+                false -> handle_invalid(bytes, input_offset, bad_step, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine handle_invalid(
+            bytes: @[u8],
+            input_offset: u64,
+            step: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && step > 0u64 && step <= bytes.length - input_offset
+            requires written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition transcode_mode {
+                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                |encoding_domains|::TranscodeMode::Lossy ->
+                    emit_scalar(bytes, input_offset + step, transcode_mode, destination, written_length, true, |utf8_codec|::UNICODE_REPLACEMENT_SCALAR)
+            }
+        }
+    }
+}
+
+public machine utf8_to_big5(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    encode_loop(input_bytes, 0u64, mode, output_buffer, 0u64, false)
+
+    machine write_single_byte(
+        bytes: @[u8],
+        next_input_offset: u64,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8,
+        output_byte: u8
+    ) -> |encoding_domains|::TranscodeResult
+        requires next_input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - next_input_offset
+    {
+        transition written_length >= destination.length {
+            true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+            false -> commit_single(bytes, next_input_offset, transcode_mode, destination, written_length, had_replacements, output_byte)
+        }
+
+        machine commit_single(
+            bytes: @[u8],
+            next_input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            output_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length < destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            destination[written_length] = output_byte;
+            encode_loop(bytes, next_input_offset, transcode_mode, destination, written_length + 1u64, had_replacements)
+        }
+    }
+
+    machine write_pair(
+        bytes: @[u8],
+        next_input_offset: u64,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8,
+        lead_byte: u8,
+        trail_byte: u8
+    ) -> |encoding_domains|::TranscodeResult
+        requires next_input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - next_input_offset
+    {
+        transition destination.length - written_length < 2u64 {
+            true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+            false -> commit_pair(bytes, next_input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, trail_byte)
+        }
+
+        machine commit_pair(
+            bytes: @[u8],
+            next_input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            lead_byte: u8,
+            trail_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && destination.length >= 2u64 && written_length <= destination.length - 2u64
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            destination[written_length] = lead_byte;
+            destination[written_length + 1u64] = trail_byte;
+            encode_loop(bytes, next_input_offset, transcode_mode, destination, written_length + 2u64, had_replacements)
+        }
+    }
+
+    machine encode_loop(
+        bytes: @[u8],
+        input_offset: u64,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> |encoding_domains|::TranscodeResult
+        requires input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - input_offset
+    {
+        transition input_offset == bytes.length {
+            true -> |encoding_domains|::TranscodeResult::Ok {
+                    written_length: written_length,
+                    had_replacements: had_replacements
+                },
+            false -> bulk_ascii_or_encode(bytes, input_offset, transcode_mode, destination, written_length, had_replacements)
+        }
+
+        machine bulk_ascii_or_encode(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let non_ascii_offset: u64 = |simd_scan|::first_non_ascii(bytes, input_offset);
+            let ascii_run: u64 = non_ascii_offset - input_offset;
+            transition ascii_run > 0u64 {
+                true -> copy_ascii_run(bytes, input_offset, non_ascii_offset, ascii_run, transcode_mode, destination, written_length, had_replacements),
+                false -> step_encode(bytes, input_offset, transcode_mode, destination, written_length, had_replacements)
+            }
+        }
+
+        machine copy_ascii_run(
+            bytes: @[u8],
+            input_offset: u64,
+            non_ascii_offset: u64,
+            ascii_run: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < non_ascii_offset && non_ascii_offset <= bytes.length
+            requires ascii_run == non_ascii_offset - input_offset && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition ascii_run > destination.length - written_length {
+                true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+                false -> commit_ascii_run(bytes, input_offset, non_ascii_offset, ascii_run, transcode_mode, destination, written_length, had_replacements)
+            }
+        }
+
+        machine commit_ascii_run(
+            bytes: @[u8],
+            input_offset: u64,
+            non_ascii_offset: u64,
+            ascii_run: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < non_ascii_offset && non_ascii_offset <= bytes.length
+            requires ascii_run == non_ascii_offset - input_offset && written_length <= destination.length
+            requires ascii_run <= destination.length - written_length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            _ = |slice_ops|::copy_bytes_range(bytes, destination, input_offset, written_length, ascii_run);
+            encode_loop(bytes, non_ascii_offset, transcode_mode, destination, written_length + ascii_run, had_replacements)
+        }
+
+        machine step_encode(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let decoded: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(bytes, input_offset);
+            transition decoded {
+                |utf8_codec|::DecodeScalarResult::Ok { scalar_value, byte_length } ->
+                    encode_scalar(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, scalar_value, byte_length),
+                |utf8_codec|::DecodeScalarResult::EndOfInput ->
+                    |encoding_domains|::TranscodeResult::Ok {
+                        written_length: written_length,
+                        had_replacements: had_replacements
+                    },
+                |utf8_codec|::DecodeScalarResult::InvalidSequence { byte_length } ->
+                    handle_invalid(bytes, input_offset, byte_length, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine encode_scalar(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            scalar_value: u32,
+            byte_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let step: u64 = match byte_length > 0u64 && byte_length <= bytes.length - input_offset {
+                true -> byte_length,
+                false -> 1u64
+            };
+            transition scalar_value <= 0x7Fu32 {
+                true -> write_single_byte(bytes, input_offset + step, transcode_mode, destination, written_length, had_replacements, scalar_value as u8),
+                false -> encode_big5_scalar(bytes, input_offset, step, transcode_mode, destination, written_length, had_replacements, scalar_value)
+            }
+        }
+
+        machine encode_big5_scalar(
+            bytes: @[u8],
+            input_offset: u64,
+            step: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            scalar_value: u32
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && step > 0u64 && step <= bytes.length - input_offset
+            requires written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let pointer: u32 = |big5_table|::big5_encode_scalar(scalar_value);
+            transition pointer < 19782u32 {
+                true -> emit_pointer_pair(bytes, input_offset + step, transcode_mode, destination, written_length, had_replacements, pointer),
+                false -> handle_unmappable(bytes, input_offset, step, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine emit_pointer_pair(
+            bytes: @[u8],
+            next_input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            pointer: u32
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length <= destination.length
+            requires pointer < 19782u32
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            let lead_byte: u8 = ((pointer / 157u32) + 0x81u32) as u8;
+            let trail_part: u32 = pointer % 157u32;
+            let trail_offset: u32 = match trail_part < 0x3Fu32 {
+                true -> 0x40u32,
+                false -> 0x62u32
+            };
+            write_pair(bytes, next_input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, (trail_part + trail_offset) as u8)
+        }
+
+        machine handle_unmappable(
+            bytes: @[u8],
+            input_offset: u64,
+            step: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && step > 0u64 && step <= bytes.length - input_offset
+            requires written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition transcode_mode {
+                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                |encoding_domains|::TranscodeMode::Lossy ->
+                    write_single_byte(bytes, input_offset + step, transcode_mode, destination, written_length, true, REPLACEMENT_ASCII_BYTE)
+            }
+        }
+
+        machine handle_invalid(
+            bytes: @[u8],
+            input_offset: u64,
+            byte_length: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let step: u64 = match byte_length > 0u64 && byte_length <= bytes.length - input_offset {
+                true -> byte_length,
+                false -> 1u64
+            };
+            transition transcode_mode {
+                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                |encoding_domains|::TranscodeMode::Lossy ->
+                    write_single_byte(bytes, input_offset + step, transcode_mode, destination, written_length, true, REPLACEMENT_ASCII_BYTE)
+            }
+        }
+    }
+}

@@ -4,7 +4,7 @@ use {omega}/language/core/collections/byte_observation.omg;
 use {omega}/language/core/collections/slice.omg as slice_ops;
 use encodings/domains.omg as encoding_domains;
 use operations/integer.omg as integer_format;
-use encodings/utf8.omg as utf8_codec;
+use encodings/unicode/utf8.omg as utf8_codec;
 
 public data Utf8Builder [copy] {
     length: u64;

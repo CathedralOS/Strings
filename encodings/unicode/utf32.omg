@@ -1,6 +1,6 @@
-// Layer 2: UTF-32LE and UTF-32BE validation and bidirectional UTF-8 transcoding.
+// Layer 2: UTF-32LE and UTF-32BE validation and bidirectional UTF-8 transcoding (`reaches none`).
 use encodings/domains.omg as encoding_domains;
-use encodings/utf8.omg as utf8_codec;
+use encodings/unicode/utf8.omg as utf8_codec;
 
 machine read_u32_ordered(
     input_bytes: @[u8],

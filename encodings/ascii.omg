@@ -1,6 +1,6 @@
-// ASCII character classification, case conversion, and trimming (`reaches none`).
-// Zero-allocation, zero-table ASCII byte classification, case folding,
-// and lifetime-preserving whitespace trimming.
+// ASCII character classification, SIMD-accelerated case folding/conversion,
+// validation, and lifetime-preserving whitespace trimming (`reaches none`).
+use operations/simd_scan.omg;
 
 public machine is_ascii_digit(
     byte_value: u8
@@ -42,6 +42,14 @@ public machine is_ascii_whitespace(
     byte_value == 32u8 || (byte_value >= 9u8 && byte_value <= 13u8)
 }
 
+public machine is_ascii(
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    |simd_scan|::is_all_ascii(input_bytes)
+}
+
 public machine to_ascii_lower(
     byte_value: u8
 ) -> u8
@@ -66,47 +74,52 @@ public machine to_ascii_upper(
     uppered
 }
 
+// SIMD-accelerated ASCII case-insensitive slice equality (32B AVX2 / 16B portable SIMD).
 public machine ascii_equal_ignore_case(
     left_bytes: @[u8],
     right_bytes: @[u8]
 ) -> bool8
     reaches none
 {
-    transition left_bytes.length != right_bytes.length {
-        true -> false,
-        false -> compare_from(left_bytes, right_bytes, 0u64)
-    }
+    |simd_scan|::ascii_equal_ignore_case_simd(left_bytes, right_bytes)
+}
 
-    machine compare_from(
-        left_slice: @[u8],
-        right_slice: @[u8],
-        byte_index: u64
-    ) -> bool8
-        requires left_slice.length == right_slice.length && byte_index <= left_slice.length
-        reaches none
-        terminates by left_slice.length - byte_index
-    {
-        transition byte_index < left_slice.length {
-            true -> compare_step(left_slice, right_slice, byte_index),
-            false -> true
-        }
+// SIMD-accelerated ASCII lowercase copy into a disjoint caller buffer.
+public machine to_ascii_lower_bytes(
+    input_bytes: @[u8],
+    output_buffer: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    |simd_scan|::ascii_transform_case_into(input_bytes, output_buffer, false)
+}
 
-        machine compare_step(
-            left_slice: @[u8],
-            right_slice: @[u8],
-            byte_index: u64
-        ) -> bool8
-            requires left_slice.length == right_slice.length && byte_index < left_slice.length
-            reaches none
-            terminates by left_slice.length - byte_index
-        {
-            let matched: bool8 = to_ascii_lower(left_slice[byte_index]) == to_ascii_lower(right_slice[byte_index]);
-            transition matched {
-                true -> compare_from(left_slice, right_slice, byte_index + 1u64),
-                false -> false
-            }
-        }
-    }
+// SIMD-accelerated ASCII uppercase copy into a disjoint caller buffer.
+public machine to_ascii_upper_bytes(
+    input_bytes: @[u8],
+    output_buffer: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    |simd_scan|::ascii_transform_case_into(input_bytes, output_buffer, true)
+}
+
+// SIMD-accelerated in-place ASCII lowercase conversion.
+public machine make_ascii_lowercase(
+    buffer: @mutable [u8]
+)
+    reaches none
+{
+    |simd_scan|::ascii_transform_case_in_place(buffer, false);
+}
+
+// SIMD-accelerated in-place ASCII uppercase conversion.
+public machine make_ascii_uppercase(
+    buffer: @mutable [u8]
+)
+    reaches none
+{
+    |simd_scan|::ascii_transform_case_in_place(buffer, true);
 }
 
 public machine trim_ascii_start<'backing>(

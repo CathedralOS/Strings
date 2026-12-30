@@ -1,16 +1,16 @@
-// Comprehensive tests for encodings/: ascii, utf8, domains/BOM, utf16, utf32,
-// latin1, windows1252, cp437, shift_jis, and euc_jp.
+// Comprehensive tests for encodings/: ascii, unicode (utf8, utf16, utf32),
+// domains/BOM, single_byte (latin1, windows1252, cp437), and cjk (shift_jis, euc_jp).
 use {omega}/language/core/collections/slice.omg as slice_ops;
 use encodings/ascii.omg as ascii_ops;
-use encodings/cp437.omg;
+use encodings/cjk/euc_jp.omg;
+use encodings/cjk/shift_jis.omg;
 use encodings/domains.omg;
-use encodings/euc_jp.omg;
-use encodings/latin1.omg;
-use encodings/shift_jis.omg;
-use encodings/utf16.omg;
-use encodings/utf32.omg;
-use encodings/utf8.omg as utf8_ops;
-use encodings/windows1252.omg;
+use encodings/single_byte/cp437.omg;
+use encodings/single_byte/latin1.omg;
+use encodings/single_byte/windows1252.omg;
+use encodings/unicode/utf16.omg;
+use encodings/unicode/utf32.omg;
+use encodings/unicode/utf8.omg as utf8_ops;
 
 public trait EncodingTests {
     machine run()
@@ -471,7 +471,7 @@ public machine test_single_byte_encodings()
         }
     );
 
-    // Windows-1252: Euro (0x80), smart quotes (0x93, 0x94), TM (0x99), em-dash (0x97)
+    // Windows-1252 (strict code page): Euro (0x80), smart quotes (0x93, 0x94), em-dash (0x97), TM (0x99)
     let cp1252_sample: [u8; 5] = [0x80u8, 0x93u8, 0x94u8, 0x97u8, 0x99u8];
     let cp1252_invalid: [u8; 2] = [0x80u8, 0x81u8];
     require_true(|windows1252|::validate_windows1252(@cp1252_sample[..]));
@@ -676,8 +676,8 @@ public machine test_shift_jis_and_euc_jp()
         }
     );
 
-    // Invalid Shift-JIS and EUC-JP bytes in Strict and Lossy modes + BufferTooSmall
-    let bad_sjis: [u8; 2] = [0x80u8, 0x41u8];
+    // Invalid Shift-JIS (0xA0 is strictly unassigned) and EUC-JP bytes in Strict and Lossy modes + BufferTooSmall
+    let bad_sjis: [u8; 2] = [0xA0u8, 0x41u8];
     let bad_eucjp: [u8; 2] = [0x8Eu8, 0x41u8];
     require_true(!|shift_jis|::validate_shift_jis(@bad_sjis[..]));
     require_true(!|euc_jp|::validate_euc_jp(@bad_eucjp[..]));

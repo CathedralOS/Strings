@@ -1,132 +1,116 @@
-# CathedralOS Strings
+# CathedralOS/Strings
 
-Zero-allocation, proof-checked string, encoding, and Unicode library for Omega (`CathedralOS/Strings`).
+Proof-checked, zero-allocation, SIMD-accelerated string operations and complete WHATWG Encoding Standard codecs for [Omega](https://github.com/CathedralOS/Omega).
 
-Every module in `encodings/`, `operations/`, and `buffers/` is **100% `reaches none`**, depends solely on `{omega}/language/core/...` with **zero `{system}` imports**, operates over caller-provided `@mutable [u8]` buffers, and runs identically across freestanding kernels (`Cathedral`), UEFI, WebAssembly, and hosted targets.
+## Design Principles
 
-## Repository Layout
+- **Zero OS reach (`reaches none`) and zero allocation:** Every module in `operations/`, `encodings/`, and `buffers/` operates on borrowed `@[u8]` slices and caller-provided `@mutable [u8]` buffers with zero `{system}` imports and zero `crashes? Trap` on public APIs. Freestanding kernels (`Cathedral`), UEFI, WebAssembly, and hosted applications consume the same package directly.
+- **Complete WHATWG Encoding Standard parity (44 encodings):** Implements all 40 official WHATWG encodings (matching Rust's `encoding_rs`), plus true `Latin1` (ISO-8859-1), IBM PC `CP437`, `UTF-32LE`, and `UTF-32BE`, backed by official WHATWG `indexes.json` tables and a 238-label WHATWG `encoding_for_label` registry.
+- **Default portable SIMD everywhere applicable:** Hot scan, search, ASCII case transforms, UTF-8 validation/counting, UTF-16 ASCII widen/narrow, and ASCII runs across all single-byte and CJK transcoders automatically dispatch to 256-bit AVX2 (`u8x32` via `|x86|::cpu_supports(Feature::Avx2)`) with a 128-bit portable SIMD (`u8x16` on SSE2, NEON, and WASM128) and scalar tail.
+- **Zero-cost nominal encoding domains:** All 44 encodings have distinct zero-cost nominal domains (`@[u8] in Utf8`, `EncodedBytes in Utf16Le`, `ShiftJis`, `Gb18030`, `Big5`, `Windows1252`, etc.) so incompatible encodings cannot be mixed at compile time.
+- **Raw byte primitives stay in `{omega}/language/core`:** `Strings` builds directly on `{omega}/language/core/collections/slice.omg` and `{hardware}/simd/` rather than duplicating core primitives.
+
+## Package Layout
 
 ```text
-build.omg
-README.md
-encodings/
-  domains.omg          # nominal domains (Utf8, Utf16Le/Be, ...), BOM detection, TranscodeMode/Result
-  ascii.omg            # ASCII classification, case ops, case-insensitive compare, trim
-  utf8.omg             # UTF-8 validation, scalar encode/decode, char boundaries
-  utf16.omg            # UTF-16LE / UTF-16BE validation & UTF-8 transcoding
-  utf32.omg            # UTF-32LE / UTF-32BE validation & UTF-8 transcoding
-  latin1.omg           # ISO-8859-1 validation & UTF-8 transcoding
-  windows1252.omg      # Windows-1252 validation & UTF-8 transcoding
-  cp437.omg            # IBM PC CP437 validation & UTF-8 transcoding
-  shift_jis.omg        # Shift-JIS validation & UTF-8 transcoding
-  euc_jp.omg           # EUC-JP validation & UTF-8 transcoding
-  tables/
-    jis0208.omg        # 94x94 JIS X 0208 forward/reverse lookup tables
-operations/
-  search.omg           # find_bytes, find_last_byte, split_once_byte, split_once_bytes
-  integer.omg          # parse_u64/i64/hex/radix, format_u64/i64/hex/hex_padded
-  unicode.omg          # case folding, UAX #29 grapheme boundaries, Latin-1 normalization
-buffers/
-  writer.omg           # BufferCursor over caller @mutable [u8]
-  builder.omg          # Utf8Builder over caller @mutable [u8]
-tests/
-  encodings_test.omg
-  operations_test.omg
-  buffers_test.omg
+Strings/
+├── build.omg
+├── operations/                           # Text & byte operations (default SIMD-accelerated)
+│   ├── simd_scan.omg                     # AVX2 (u8x32) + 128-bit (u8x16) ASCII/byte/UTF-8/case engine
+│   ├── search.omg                        # Dual-endpoint SIMD find_bytes, find_last_byte, split_once_*
+│   ├── integer.omg                       # Strict overflow-checked parse/format (u64, i64, hex, radix 2..36)
+│   └── unicode.omg                       # Case folding, UAX #29 grapheme clusters, Latin-1 NFC/NFD
+├── encodings/                            # Complete WHATWG Encoding Standard + extended codecs
+│   ├── domains.omg                       # All 44 nominal encoding domains, EncodingId, BOM detection
+│   ├── ascii.omg                         # ASCII predicates, SIMD case transforms & ignore-case compare, trim
+│   ├── registry.omg                      # Official WHATWG 238-label lookup & unified 44-encoding dispatch
+│   ├── unicode/
+│   │   ├── utf8.omg                      # SIMD validate_utf8 / count_utf8_scalars, scalar decode/encode, boundaries
+│   │   ├── utf16.omg                     # SIMD ASCII widen/narrow + surrogate-pair UTF-16LE / UTF-16BE
+│   │   └── utf32.omg                     # UTF-32LE / UTF-32BE validation and UTF-8 transcoding
+│   ├── single_byte/                      # All 27 WHATWG single-byte tables + ISO-8859-8-I, Latin-1, CP437
+│   │   ├── engine.omg                    # Shared SIMD ASCII-run validator & bidirectional table transcoder
+│   │   ├── latin1.omg                    # ISO-8859-1 (strict 1:1 U+0000..=U+00FF)
+│   │   ├── cp437.omg                     # IBM PC Code Page 437
+│   │   ├── ibm866.omg                    # DOS Cyrillic
+│   │   ├── iso8859_{2..8,8_i,10,13..16}.omg
+│   │   ├── koi8_r.omg, koi8_u.omg        # Russian / Ukrainian KOI8
+│   │   ├── macintosh.omg, x_mac_cyrillic.omg
+│   │   └── windows874.omg, windows1250.omg .. windows1258.omg (incl. `web_windows1252_to_utf8`)
+│   ├── cjk/                              # All 7 WHATWG multi-byte & stateful CJK encodings
+│   │   ├── shift_jis.omg                 # Shift_JIS (JIS X 0208 + EUDC + half-width Katakana)
+│   │   ├── euc_jp.omg                    # EUC-JP (JIS X 0208 + 0x8E Katakana + 0x8F JIS X 0212)
+│   │   ├── iso_2022_jp.omg               # Stateful 7-bit ISO-2022-JP (ASCII / Roman / Katakana / JIS X 0208)
+│   │   ├── gbk.omg                       # GBK (1/2-byte Simplified Chinese + 0x80 Euro)
+│   │   ├── gb18030.omg                   # GB18030 (full lossless 1/2/4-byte Unicode coverage)
+│   │   ├── big5.omg                      # Big5 (incl. Plane 2 & WHATWG 2-scalar sequences)
+│   │   ├── euc_kr.omg                    # EUC-KR / Unified Hangul Code
+│   │   └── tables/                       # Packed .rodata WHATWG index blobs (jis0208, jis0212, gb18030, big5, euc_kr)
+│   └── misc/
+│       ├── x_user_defined.omg            # WHATWG x-user-defined (0x80..=0xFF <-> U+F780..=U+F7FF)
+│       └── replacement.omg               # WHATWG replacement security sentinel encoding
+├── buffers/                              # Caller-backed zero-allocation builders
+│   ├── writer.omg                        # Sticky-overflow BufferCursor over caller-owned @mutable [u8]
+│   └── builder.omg                       # Valid-UTF-8-preserving Utf8Builder over caller-owned @mutable [u8]
+└── tests/
+    ├── encodings_test.omg
+    ├── operations_test.omg
+    ├── buffers_test.omg
+    └── whatwg_and_simd_test.omg          # SIMD boundary sweeps, all 44 encodings, WHATWG registry tests
 ```
 
-Each legacy encoding lives in its own module so consumers only compile the codecs and lookup tables they actually import.
+## Quick Examples
 
-## Zero-Cost Encoding Domains
-
-`encodings/domains.omg` attaches static encoding identities with zero runtime tag or storage overhead so incompatible encodings cannot be mixed at compile time:
-
-- `[u8]::Utf8` — verified by the compiler's `valid_utf8(@self[..])` byte observation predicate (`@[u8] in Utf8`).
-- `EncodedBytes<'backing>` — single-field `[copy]` borrowed slice view carrying nominal domains:
-  - `EncodedBytes::Utf16Le`, `EncodedBytes::Utf16Be`
-  - `EncodedBytes::Utf32Le`, `EncodedBytes::Utf32Be`
-  - `EncodedBytes::Latin1`, `EncodedBytes::Windows1252`, `EncodedBytes::Cp437`
-  - `EncodedBytes::ShiftJis`, `EncodedBytes::EucJp`
-
-Each multi-byte or restricted encoding provides `validate_*` and `admit_*` machines that check the byte sequence before issuing its domain-qualified view, alongside `*_as_bytes` helpers to strip the domain explicitly.
-
-## Module Reference
-
-### `encodings/`
-- **`encodings/domains.omg`**: Encoding domains (`Utf8`, `Utf16Le`, `Utf16Be`, `Utf32Le`, `Utf32Be`, `Latin1`, `Windows1252`, `Cp437`, `ShiftJis`, `EucJp`), `EncodedBytes<'backing>`, `Admitted*<'backing>`, `BomKind`, `BomDetection`, `detect_bom`, `TranscodeMode` (`Strict` / `Lossy`), `TranscodeResult`.
-- **`encodings/ascii.omg`**: `is_ascii_digit`, `is_ascii_hex_digit`, `is_ascii_alpha`, `is_ascii_alphanumeric`, `is_ascii_whitespace`, `to_ascii_lower`, `to_ascii_upper`, `ascii_equal_ignore_case`, `trim_ascii_start`, `trim_ascii_end`, `trim_ascii`.
-- **`encodings/utf8.omg`**: `DecodeScalarResult`, `EncodeScalarResult`, `UNICODE_REPLACEMENT_SCALAR`, `UNICODE_MAXIMUM_SCALAR`, `is_valid_unicode_scalar`, `utf8_encoded_length`, `utf8_sequence_length`, `is_utf8_char_boundary`, `floor_utf8_boundary`, `prev_utf8_boundary`, `decode_utf8_scalar`, `encode_utf8_scalar`, `format_utf8_scalar`, `validate_utf8`, `count_utf8_scalars`.
-- **`encodings/utf16.omg`**: `validate_utf16_le`, `validate_utf16_be`, `admit_utf16_le`, `admit_utf16_be`, `utf16_le_to_utf8`, `utf16_be_to_utf8`, `utf8_to_utf16_le`, `utf8_to_utf16_be`.
-- **`encodings/utf32.omg`**: `validate_utf32_le`, `validate_utf32_be`, `admit_utf32_le`, `admit_utf32_be`, `utf32_le_to_utf8`, `utf32_be_to_utf8`, `utf8_to_utf32_le`, `utf8_to_utf32_be`.
-- **`encodings/latin1.omg`**: `validate_latin1`, `latin1_to_utf8`, `utf8_to_latin1`.
-- **`encodings/windows1252.omg`**: `validate_windows1252`, `admit_windows1252`, `windows1252_to_utf8`, `utf8_to_windows1252`, `web_windows1252_to_utf8`.
-  Use `web_windows1252_to_utf8(input_bytes, output_buffer)` for the
-  [WHATWG Windows-1252 index](https://encoding.spec.whatwg.org/index-windows-1252.txt).
-  Bytes 81, 8D, 8F, 90 and 9D in hexadecimal decode to the corresponding
-  C1 controls. Every byte has a mapping and a successful result reports
-  no replacements. Provide up to three output bytes per input byte.
-  The ordinary code-page decoder retains its strict rejection and lossy
-  replacement behavior for those five bytes.
-- **`encodings/cp437.omg`**: `validate_cp437`, `cp437_to_utf8`, `utf8_to_cp437`.
-- **`encodings/shift_jis.omg`**: `validate_shift_jis`, `admit_shift_jis`, `shift_jis_to_utf8`, `utf8_to_shift_jis`.
-- **`encodings/euc_jp.omg`**: `validate_euc_jp`, `admit_euc_jp`, `euc_jp_to_utf8`, `utf8_to_euc_jp`.
-- **`encodings/tables/jis0208.omg`**: Full 94×94 JIS X 0208 Level 1 & Level 2 forward/reverse tables shared by `shift_jis.omg` and `euc_jp.omg`.
-
-### `operations/`
-- **`operations/search.omg`**: `SplitBytes<'backing>`, `find_bytes`, `find_last_byte`, `split_once_byte`, `split_once_bytes`.
-- **`operations/integer.omg`**: `ParseUnsignedResult`, `ParseSignedResult`, `FormatResult`, `parse_u64`, `parse_i64`, `parse_u64_hex`, `parse_u64_radix`, `format_u64`, `format_i64`, `format_u64_hex`, `format_u64_hex_padded`.
-- **`operations/unicode.omg`**: `fold_unicode_scalar`, `utf8_equal_ignore_case_basic`, `next_grapheme_boundary`, `prev_grapheme_boundary`, `CanonicalDecomposition`, `CanonicalComposition`, `decompose_latin1_scalar`, `compose_latin1_pair`.
-
-### `buffers/`
-- **`buffers/writer.omg`**: `BufferCursor`, `cursor_new`, `cursor_written`, `write_byte`, `write_bytes`, `write_u64`, `write_i64`, `write_hex`, `write_hex_padded`.
-- **`buffers/builder.omg`**: `Utf8Builder`, `builder_new`, `builder_clear`, `builder_written`, `builder_as_utf8`, `builder_is_valid_utf8`, `push_utf8`, `push_checked_utf8`, `push_scalar`, `push_u64`, `push_i64`, `push_hex`, `push_hex_padded`.
-
-## Usage Example
+### WHATWG Label Lookup & Transcoding
 
 ```omega
-use {strings}/buffers/builder.omg as utf8_builder;
-use {strings}/encodings/domains.omg as domains;
-use {strings}/encodings/shift_jis.omg as shift_jis;
+use {strings}/encodings/domains.omg as encoding_domains;
+use {strings}/encodings/registry.omg as encoding_registry;
 
-machine format_banner(
-    shift_jis_title: @[u8],
+machine decode_charset(
+    charset_label: @[u8],
+    raw_bytes: @[u8],
     output_buffer: @mutable [u8]
-) -> u64
+) -> |encoding_domains|::TranscodeResult
     reaches none
 {
-    mutable decoded: [u8; 64];
-    let result: |domains|::TranscodeResult = |shift_jis|::shift_jis_to_utf8(
-        shift_jis_title,
-        |domains|::TranscodeMode::Lossy,
-        @mutable decoded[..]
-    );
-    let written_utf8: u64 = match result {
-        |domains|::TranscodeResult::Ok { written_length, .. } -> written_length,
-        _ -> 0u64
-    };
-    mutable builder: |utf8_builder|::Utf8Builder = |utf8_builder|::builder_new();
-    let label: [u8; 7] = "Title: ";
-    _ = |utf8_builder|::push_checked_utf8(output_buffer, @mutable builder, @label[..]);
-    match written_utf8 <= 64u64 {
-        true -> {
-            _ = |utf8_builder|::push_checked_utf8(output_buffer, @mutable builder, @decoded[0u64..written_utf8]);
-        },
-        false -> {}
-    };
-    builder.length
+    let lookup: |encoding_registry|::EncodingLookup = |encoding_registry|::encoding_for_label(charset_label);
+    transition lookup {
+        |encoding_registry|::EncodingLookup::Found { encoding } ->
+            |encoding_registry|::decode_to_utf8_by_encoding(
+                encoding,
+                raw_bytes,
+                |encoding_domains|::TranscodeMode::Lossy,
+                output_buffer
+            ),
+        |encoding_registry|::EncodingLookup::Unknown ->
+            |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: 0u64 }
+    }
 }
 ```
 
-## Testing
+### Direct Typed Codec & SIMD Search
 
-Run the full suite on the Psi interpreter:
+```omega
+use {strings}/encodings/cjk/shift_jis.omg as shift_jis;
+use {strings}/encodings/domains.omg as encoding_domains;
+use {strings}/operations/search.omg as search_ops;
 
-```bash
-omega run --tests build.omg
+machine find_title_separator(
+    utf8_line: @[u8]
+) -> u64
+    reaches none
+{
+    |search_ops|::find_bytes(utf8_line, "::", 0u64)
+}
 ```
 
-Compare Psi interpretation against compiled native executables:
+## Verification
+
+Run the full Psi-vs-native comparison suite and cross-target freestanding checks:
 
 ```bash
-omega build --compare-tests --build-dir /tmp/strings-test-build build.omg
+omega build --compare-tests build.omg
+omega --check --target linux_arm64 build.omg
+omega --check --target wasm32_freestanding build.omg
 ```

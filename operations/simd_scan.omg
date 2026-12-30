@@ -1,0 +1,1247 @@
+// Default portable SIMD primitives for string scanning, ASCII classification,
+// case transformation, and UTF-8 scalar counting (`reaches none`, zero traps).
+//
+// Dispatches to 256-bit AVX2 (`u8x32`) when `x86_64::cpu_supports(Avx2)` holds,
+// 128-bit portable SIMD (`u8x16` -> SSE2 / NEON / Wasm128) otherwise, and
+// scalar loops for tails under 16 bytes.
+use {hardware}/simd/mask.omg as simd_mask;
+use {hardware}/simd/simd.omg;
+use {hardware}/simd/u8x16.omg;
+use {hardware}/simd/u8x32.omg;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+use {omega}/language/core/numeric/integer.omg as integer_ops;
+
+// Return the first byte index `>= start_offset` with bit 7 set (`>= 0x80`),
+// or `input_bytes.length` if all remaining bytes are ASCII.
+public machine first_non_ascii(
+    input_bytes: @[u8],
+    start_offset: u64
+) -> u64
+    requires start_offset <= input_bytes.length
+    reaches none
+    ensures result >= start_offset && result <= input_bytes.length
+{
+    let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
+    let found: u64 = match has_avx2 {
+        true -> scan_avx2(input_bytes, start_offset),
+        false -> scan_128(input_bytes, start_offset)
+    };
+    found
+
+    machine scan_avx2(
+        bytes: @[u8],
+        offset: u64
+    ) -> u64
+        requires offset <= bytes.length
+        requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+        reaches none
+        ensures result >= offset && result <= bytes.length
+        terminates by bytes.length - offset
+    {
+        transition bytes.length >= 32u64 && offset <= bytes.length - 32u64 {
+            true -> step_avx2(bytes, offset),
+            false -> scan_128(bytes, offset)
+        }
+
+        machine step_avx2(
+            bytes: @[u8],
+            offset: u64
+        ) -> u64
+            requires bytes.length >= 32u64 && offset <= bytes.length - 32u64
+            requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+            reaches none
+            ensures result >= offset && result <= bytes.length
+            terminates by bytes.length - offset
+        {
+            let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+            let high_bits: u32 = |u8x32|::to_bitmask(@block);
+            transition high_bits == 0u32 {
+                true -> scan_avx2(bytes, offset + 32u64),
+                false -> resolve_avx2_hit(bytes.length, offset, high_bits)
+            }
+        }
+
+        machine resolve_avx2_hit(
+            total_length: u64,
+            offset: u64,
+            high_bits: u32
+        ) -> u64
+            requires total_length >= 32u64 && offset <= total_length - 32u64
+            reaches none
+            ensures result >= offset && result <= total_length
+        {
+            let lane: u64 = |integer_ops|::trailing_zeros_u32(high_bits) as u64;
+            transition lane < 32u64 {
+                true -> offset + lane,
+                false -> offset
+            }
+        }
+    }
+
+    machine scan_128(
+        bytes: @[u8],
+        offset: u64
+    ) -> u64
+        requires offset <= bytes.length
+        reaches none
+        ensures result >= offset && result <= bytes.length
+        terminates by bytes.length - offset
+    {
+        let limit_vec: |simd|::Lanes<u8, 16> = |u8x16|::splat(0x80u8);
+        scan_128_loop(bytes, offset, @limit_vec)
+
+        machine scan_128_loop(
+            bytes: @[u8],
+            offset: u64,
+            limit_vec: @|simd|::Lanes<u8, 16>
+        ) -> u64
+            requires offset <= bytes.length
+            reaches none
+            ensures result >= offset && result <= bytes.length
+            terminates by bytes.length - offset
+        {
+            transition bytes.length >= 16u64 && offset <= bytes.length - 16u64 {
+                true -> step_128(bytes, offset, limit_vec),
+                false -> scan_scalar(bytes, offset)
+            }
+
+            machine step_128(
+                bytes: @[u8],
+                offset: u64,
+                limit_vec: @|simd|::Lanes<u8, 16>
+            ) -> u64
+                requires bytes.length >= 16u64 && offset <= bytes.length - 16u64
+                reaches none
+                ensures result >= offset && result <= bytes.length
+                terminates by bytes.length - offset
+            {
+                let block: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, offset);
+                let high_mask: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_ge(@block, limit_vec);
+                let high_bits: u64 = |simd_mask|::to_bitmask_u8x16(@high_mask);
+                transition high_bits == 0u64 {
+                    true -> scan_128_loop(bytes, offset + 16u64, limit_vec),
+                    false -> resolve_128_hit(bytes.length, offset, high_bits)
+                }
+            }
+
+            machine resolve_128_hit(
+                total_length: u64,
+                offset: u64,
+                high_bits: u64
+            ) -> u64
+                requires total_length >= 16u64 && offset <= total_length - 16u64
+                reaches none
+                ensures result >= offset && result <= total_length
+            {
+                let lane: u64 = |integer_ops|::trailing_zeros_u64(high_bits) as u64;
+                transition lane < 16u64 {
+                    true -> offset + lane,
+                    false -> offset
+                }
+            }
+        }
+    }
+
+    machine scan_scalar(
+        bytes: @[u8],
+        offset: u64
+    ) -> u64
+        requires offset <= bytes.length
+        reaches none
+        ensures result >= offset && result <= bytes.length
+        terminates by bytes.length - offset
+    {
+        transition offset < bytes.length {
+            true -> step_scalar(bytes, offset),
+            false -> bytes.length
+        }
+
+        machine step_scalar(
+            bytes: @[u8],
+            offset: u64
+        ) -> u64
+            requires offset < bytes.length
+            reaches none
+            ensures result >= offset && result <= bytes.length
+            terminates by bytes.length - offset
+        {
+            transition bytes[offset] >= 0x80u8 {
+                true -> offset,
+                false -> scan_scalar(bytes, offset + 1u64)
+            }
+        }
+    }
+}
+
+public machine is_all_ascii(
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    first_non_ascii(input_bytes, 0u64) == input_bytes.length
+}
+
+// Find the first index `>= start_offset` where `input_bytes[index] == target_byte`,
+// or `input_bytes.length` if absent. Uses 32-byte AVX2 / 16-byte portable SIMD.
+public machine find_byte_simd(
+    input_bytes: @[u8],
+    target_byte: u8,
+    start_offset: u64
+) -> u64
+    requires start_offset <= input_bytes.length
+    reaches none
+    ensures result >= start_offset && result <= input_bytes.length
+{
+    let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
+    let found: u64 = match has_avx2 {
+        true -> scan_avx2_entry(input_bytes, target_byte, start_offset),
+        false -> scan_128_entry(input_bytes, target_byte, start_offset)
+    };
+    found
+
+    machine scan_avx2_entry(
+        bytes: @[u8],
+        needle: u8,
+        offset: u64
+    ) -> u64
+        requires offset <= bytes.length
+        requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+        reaches none
+        ensures result >= offset && result <= bytes.length
+    {
+        let needle_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(needle);
+        scan_avx2_loop(bytes, needle, @needle_vec, offset)
+
+        machine scan_avx2_loop(
+            bytes: @[u8],
+            needle: u8,
+            needle_vec: @|simd|::Lanes<u8, 32>,
+            offset: u64
+        ) -> u64
+            requires offset <= bytes.length
+            requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+            reaches none
+            ensures result >= offset && result <= bytes.length
+            terminates by bytes.length - offset
+        {
+            transition bytes.length >= 32u64 && offset <= bytes.length - 32u64 {
+                true -> step_avx2(bytes, needle, needle_vec, offset),
+                false -> scan_128_entry(bytes, needle, offset)
+            }
+
+            machine step_avx2(
+                bytes: @[u8],
+                needle: u8,
+                needle_vec: @|simd|::Lanes<u8, 32>,
+                offset: u64
+            ) -> u64
+                requires bytes.length >= 32u64 && offset <= bytes.length - 32u64
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+                ensures result >= offset && result <= bytes.length
+                terminates by bytes.length - offset
+            {
+                let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+                let matched: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@block, needle_vec);
+                let bits: u32 = |u8x32|::to_bitmask(@matched);
+                transition bits == 0u32 {
+                    true -> scan_avx2_loop(bytes, needle, needle_vec, offset + 32u64),
+                    false -> resolve_hit(bytes.length, offset, bits)
+                }
+            }
+
+            machine resolve_hit(
+                total_length: u64,
+                offset: u64,
+                bits: u32
+            ) -> u64
+                requires total_length >= 32u64 && offset <= total_length - 32u64
+                reaches none
+                ensures result >= offset && result <= total_length
+            {
+                let lane: u64 = |integer_ops|::trailing_zeros_u32(bits) as u64;
+                transition lane < 32u64 {
+                    true -> offset + lane,
+                    false -> offset
+                }
+            }
+        }
+    }
+
+    machine scan_128_entry(
+        bytes: @[u8],
+        needle: u8,
+        offset: u64
+    ) -> u64
+        requires offset <= bytes.length
+        reaches none
+        ensures result >= offset && result <= bytes.length
+    {
+        let needle_vec: |simd|::Lanes<u8, 16> = |u8x16|::splat(needle);
+        scan_128_loop(bytes, needle, @needle_vec, offset)
+
+        machine scan_128_loop(
+            bytes: @[u8],
+            needle: u8,
+            needle_vec: @|simd|::Lanes<u8, 16>,
+            offset: u64
+        ) -> u64
+            requires offset <= bytes.length
+            reaches none
+            ensures result >= offset && result <= bytes.length
+            terminates by bytes.length - offset
+        {
+            transition bytes.length >= 16u64 && offset <= bytes.length - 16u64 {
+                true -> step_128(bytes, needle, needle_vec, offset),
+                false -> scan_scalar(bytes, needle, offset)
+            }
+
+            machine step_128(
+                bytes: @[u8],
+                needle: u8,
+                needle_vec: @|simd|::Lanes<u8, 16>,
+                offset: u64
+            ) -> u64
+                requires bytes.length >= 16u64 && offset <= bytes.length - 16u64
+                reaches none
+                ensures result >= offset && result <= bytes.length
+                terminates by bytes.length - offset
+            {
+                let block: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, offset);
+                let matched: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@block, needle_vec);
+                let bits: u64 = |simd_mask|::to_bitmask_u8x16(@matched);
+                transition bits == 0u64 {
+                    true -> scan_128_loop(bytes, needle, needle_vec, offset + 16u64),
+                    false -> resolve_128(bytes.length, offset, bits)
+                }
+            }
+
+            machine resolve_128(
+                total_length: u64,
+                offset: u64,
+                bits: u64
+            ) -> u64
+                requires total_length >= 16u64 && offset <= total_length - 16u64
+                reaches none
+                ensures result >= offset && result <= total_length
+            {
+                let lane: u64 = |integer_ops|::trailing_zeros_u64(bits) as u64;
+                transition lane < 16u64 {
+                    true -> offset + lane,
+                    false -> offset
+                }
+            }
+        }
+    }
+
+    machine scan_scalar(
+        bytes: @[u8],
+        needle: u8,
+        offset: u64
+    ) -> u64
+        requires offset <= bytes.length
+        reaches none
+        ensures result >= offset && result <= bytes.length
+        terminates by bytes.length - offset
+    {
+        transition offset < bytes.length {
+            true -> step_scalar(bytes, needle, offset),
+            false -> bytes.length
+        }
+
+        machine step_scalar(
+            bytes: @[u8],
+            needle: u8,
+            offset: u64
+        ) -> u64
+            requires offset < bytes.length
+            reaches none
+            ensures result >= offset && result <= bytes.length
+            terminates by bytes.length - offset
+        {
+            transition bytes[offset] == needle {
+                true -> offset,
+                false -> scan_scalar(bytes, needle, offset + 1u64)
+            }
+        }
+    }
+}
+
+// Find the last index `< input_bytes.length` where `input_bytes[index] == target_byte`,
+// or `input_bytes.length` if absent. Uses backward 32-byte AVX2 / 16-byte portable SIMD.
+public machine find_last_byte_simd(
+    input_bytes: @[u8],
+    target_byte: u8
+) -> u64
+    reaches none
+    ensures result <= input_bytes.length
+{
+    let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
+    transition has_avx2 {
+        true -> scan_back_avx2_entry(input_bytes, target_byte),
+        false -> scan_back_128_entry(input_bytes, target_byte, input_bytes.length)
+    }
+
+    machine scan_back_avx2_entry(
+        bytes: @[u8],
+        needle: u8
+    ) -> u64
+        requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+        reaches none
+        ensures result <= bytes.length
+    {
+        let needle_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(needle);
+        scan_back_avx2_loop(bytes, needle, @needle_vec, bytes.length)
+
+        machine scan_back_avx2_loop(
+            bytes: @[u8],
+            needle: u8,
+            needle_vec: @|simd|::Lanes<u8, 32>,
+            remaining: u64
+        ) -> u64
+            requires remaining <= bytes.length
+            requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+            reaches none
+            ensures result <= bytes.length
+            terminates by remaining
+        {
+            transition remaining >= 32u64 {
+                true -> step_back_avx2(bytes, needle, needle_vec, remaining - 32u64),
+                false -> scan_back_128_entry(bytes, needle, remaining)
+            }
+
+            machine step_back_avx2(
+                bytes: @[u8],
+                needle: u8,
+                needle_vec: @|simd|::Lanes<u8, 32>,
+                block_start: u64
+            ) -> u64
+                requires bytes.length >= 32u64 && block_start <= bytes.length - 32u64
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+                ensures result <= bytes.length
+                terminates by block_start + 32u64
+            {
+                let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, block_start);
+                let matched: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@block, needle_vec);
+                let bits: u32 = |u8x32|::to_bitmask(@matched);
+                transition bits == 0u32 {
+                    true -> scan_back_avx2_loop(bytes, needle, needle_vec, block_start),
+                    false -> resolve_back_avx2(bytes.length, block_start, bits)
+                }
+            }
+
+            machine resolve_back_avx2(
+                total_length: u64,
+                block_start: u64,
+                bits: u32
+            ) -> u64
+                requires total_length >= 32u64 && block_start <= total_length - 32u64
+                reaches none
+                ensures result <= total_length
+            {
+                let leading: u64 = |integer_ops|::leading_zeros_u32(bits) as u64;
+                transition leading < 32u64 {
+                    true -> block_start + (31u64 - leading),
+                    false -> block_start
+                }
+            }
+        }
+    }
+
+    machine scan_back_128_entry(
+        bytes: @[u8],
+        needle: u8,
+        remaining: u64
+    ) -> u64
+        requires remaining <= bytes.length
+        reaches none
+        ensures result <= bytes.length
+    {
+        let needle_vec: |simd|::Lanes<u8, 16> = |u8x16|::splat(needle);
+        scan_back_128_loop(bytes, needle, @needle_vec, remaining)
+
+        machine scan_back_128_loop(
+            bytes: @[u8],
+            needle: u8,
+            needle_vec: @|simd|::Lanes<u8, 16>,
+            remaining: u64
+        ) -> u64
+            requires remaining <= bytes.length
+            reaches none
+            ensures result <= bytes.length
+            terminates by remaining
+        {
+            transition remaining >= 16u64 {
+                true -> step_back_128(bytes, needle, needle_vec, remaining - 16u64),
+                false -> scan_back_scalar(bytes, needle, remaining)
+            }
+
+            machine step_back_128(
+                bytes: @[u8],
+                needle: u8,
+                needle_vec: @|simd|::Lanes<u8, 16>,
+                block_start: u64
+            ) -> u64
+                requires bytes.length >= 16u64 && block_start <= bytes.length - 16u64
+                reaches none
+                ensures result <= bytes.length
+                terminates by block_start + 16u64
+            {
+                let block: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, block_start);
+                let matched: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@block, needle_vec);
+                let bits: u64 = |simd_mask|::to_bitmask_u8x16(@matched);
+                transition bits == 0u64 {
+                    true -> scan_back_128_loop(bytes, needle, needle_vec, block_start),
+                    false -> resolve_back_128(bytes.length, block_start, bits)
+                }
+            }
+
+            machine resolve_back_128(
+                total_length: u64,
+                block_start: u64,
+                bits: u64
+            ) -> u64
+                requires total_length >= 16u64 && block_start <= total_length - 16u64
+                reaches none
+                ensures result <= total_length
+            {
+                let leading: u64 = |integer_ops|::leading_zeros_u64(bits) as u64;
+                let lane: u64 = 63u64 -| leading;
+                transition lane < 16u64 {
+                    true -> block_start + lane,
+                    false -> block_start
+                }
+            }
+        }
+    }
+
+    machine scan_back_scalar(
+        bytes: @[u8],
+        needle: u8,
+        remaining: u64
+    ) -> u64
+        requires remaining <= bytes.length
+        reaches none
+        ensures result <= bytes.length
+        terminates by remaining
+    {
+        transition remaining > 0u64 {
+            true -> check_scalar(bytes, needle, remaining - 1u64),
+            false -> bytes.length
+        }
+
+        machine check_scalar(
+            bytes: @[u8],
+            needle: u8,
+            candidate: u64
+        ) -> u64
+            requires candidate < bytes.length
+            reaches none
+            ensures result <= bytes.length
+            terminates by candidate + 1u64
+        {
+            transition bytes[candidate] == needle {
+                true -> candidate,
+                false -> scan_back_scalar(bytes, needle, candidate)
+            }
+        }
+    }
+}
+
+// Count bytes that are NOT UTF-8 continuation bytes (`(byte & 0xC0) != 0x80`).
+// On valid UTF-8 slices this equals the exact Unicode scalar count at 32B/16B per iteration.
+public machine count_utf8_lead_bytes(
+    input_bytes: @[u8]
+) -> u64
+    reaches none
+    ensures result <= input_bytes.length
+{
+    let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
+    transition has_avx2 {
+        true -> count_avx2_entry(input_bytes),
+        false -> count_128_entry(input_bytes, 0u64, 0u64)
+    }
+
+    machine count_avx2_entry(
+        bytes: @[u8]
+    ) -> u64
+        requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+        reaches none
+        ensures result <= bytes.length
+    {
+        let mask_c0: |simd|::Lanes<u8, 32> = |u8x32|::splat(0xC0u8);
+        let tag_80: |simd|::Lanes<u8, 32> = |u8x32|::splat(0x80u8);
+        count_avx2_loop(bytes, 0u64, 0u64, @mask_c0, @tag_80)
+
+        machine count_avx2_loop(
+            bytes: @[u8],
+            offset: u64,
+            total: u64,
+            mask_c0: @|simd|::Lanes<u8, 32>,
+            tag_80: @|simd|::Lanes<u8, 32>
+        ) -> u64
+            requires offset <= bytes.length && total <= offset
+            requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+            reaches none
+            ensures result <= bytes.length
+            terminates by bytes.length - offset
+        {
+            transition bytes.length >= 32u64 && offset <= bytes.length - 32u64 {
+                true -> step_avx2(bytes, offset, total, mask_c0, tag_80),
+                false -> count_128_entry(bytes, offset, total)
+            }
+
+            machine step_avx2(
+                bytes: @[u8],
+                offset: u64,
+                total: u64,
+                mask_c0: @|simd|::Lanes<u8, 32>,
+                tag_80: @|simd|::Lanes<u8, 32>
+            ) -> u64
+                requires bytes.length >= 32u64 && offset <= bytes.length - 32u64 && total <= offset && total <= bytes.length - 32u64
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+                ensures result <= bytes.length
+                terminates by bytes.length - offset
+            {
+                let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+                let top_two: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block, mask_c0);
+                let cont: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@top_two, tag_80);
+                let cont_count: u64 = |integer_ops|::count_ones_u32(|u8x32|::to_bitmask(@cont)) as u64;
+                let leads: u64 = 32u64 - cont_count;
+                count_avx2_loop(bytes, offset + 32u64, total + leads, mask_c0, tag_80)
+            }
+        }
+    }
+
+    machine count_128_entry(
+        bytes: @[u8],
+        offset: u64,
+        total: u64
+    ) -> u64
+        requires offset <= bytes.length && total <= offset
+        reaches none
+        ensures result <= bytes.length
+    {
+        let mask_c0: |simd|::Lanes<u8, 16> = |u8x16|::splat(0xC0u8);
+        let tag_80: |simd|::Lanes<u8, 16> = |u8x16|::splat(0x80u8);
+        count_128_loop(bytes, offset, total, @mask_c0, @tag_80)
+
+        machine count_128_loop(
+            bytes: @[u8],
+            offset: u64,
+            total: u64,
+            mask_c0: @|simd|::Lanes<u8, 16>,
+            tag_80: @|simd|::Lanes<u8, 16>
+        ) -> u64
+            requires offset <= bytes.length && total <= offset
+            reaches none
+            ensures result <= bytes.length
+            terminates by bytes.length - offset
+        {
+            transition bytes.length >= 16u64 && offset <= bytes.length - 16u64 {
+                true -> step_128(bytes, offset, total, mask_c0, tag_80),
+                false -> count_scalar(bytes, offset, total)
+            }
+
+            machine step_128(
+                bytes: @[u8],
+                offset: u64,
+                total: u64,
+                mask_c0: @|simd|::Lanes<u8, 16>,
+                tag_80: @|simd|::Lanes<u8, 16>
+            ) -> u64
+                requires bytes.length >= 16u64 && offset <= bytes.length - 16u64 && total <= offset && total <= bytes.length - 16u64
+                reaches none
+                ensures result <= bytes.length
+                terminates by bytes.length - offset
+            {
+                let block: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, offset);
+                let top_two: |simd|::Lanes<u8, 16> = |u8x16|::bit_and(@block, mask_c0);
+                let cont: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@top_two, tag_80);
+                let cont_count: u64 = |integer_ops|::count_ones_u64(|simd_mask|::to_bitmask_u8x16(@cont)) as u64;
+                let leads: u64 = match cont_count <= 16u64 {
+                    true -> 16u64 - cont_count,
+                    false -> 0u64
+                };
+                count_128_loop(bytes, offset + 16u64, total + leads, mask_c0, tag_80)
+            }
+        }
+    }
+
+    machine count_scalar(
+        bytes: @[u8],
+        offset: u64,
+        total: u64
+    ) -> u64
+        requires offset <= bytes.length && total <= offset
+        reaches none
+        ensures result <= bytes.length
+        terminates by bytes.length - offset
+    {
+        transition offset < bytes.length {
+            true -> step_scalar(bytes, offset, total),
+            false -> total
+        }
+
+        machine step_scalar(
+            bytes: @[u8],
+            offset: u64,
+            total: u64
+        ) -> u64
+            requires offset < bytes.length && total <= offset
+            reaches none
+            ensures result <= bytes.length
+            terminates by bytes.length - offset
+        {
+            let add: u64 = match (bytes[offset] & 0xC0u8) != 0x80u8 {
+                true -> 1u64,
+                false -> 0u64
+            };
+            count_scalar(bytes, offset + 1u64, total + add)
+        }
+    }
+}
+
+// SIMD-accelerated ASCII case-insensitive equality (`left` and `right` must have equal length).
+public machine ascii_equal_ignore_case_simd(
+    left_bytes: @[u8],
+    right_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    transition left_bytes.length != right_bytes.length {
+        true -> false,
+        false -> dispatch_equal(left_bytes, right_bytes)
+    }
+
+    machine dispatch_equal(
+        left: @[u8],
+        right: @[u8]
+    ) -> bool8
+        requires left.length == right.length
+        reaches none
+    {
+        let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
+        transition has_avx2 {
+            true -> compare_avx2_entry(left, right),
+            false -> compare_128_entry(left, right, 0u64)
+        }
+    }
+
+    machine compare_avx2_entry(
+        left: @[u8],
+        right: @[u8]
+    ) -> bool8
+        requires left.length == right.length
+        requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+        reaches none
+    {
+        let upper_a: |simd|::Lanes<u8, 32> = |u8x32|::splat(65u8);
+        let upper_z: |simd|::Lanes<u8, 32> = |u8x32|::splat(90u8);
+        let case_bit: |simd|::Lanes<u8, 32> = |u8x32|::splat(32u8);
+        compare_avx2_loop(left, right, 0u64, @upper_a, @upper_z, @case_bit)
+
+        machine compare_avx2_loop(
+            left: @[u8],
+            right: @[u8],
+            offset: u64,
+            upper_a: @|simd|::Lanes<u8, 32>,
+            upper_z: @|simd|::Lanes<u8, 32>,
+            case_bit: @|simd|::Lanes<u8, 32>
+        ) -> bool8
+            requires left.length == right.length && offset <= left.length
+            requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+            reaches none
+            terminates by left.length - offset
+        {
+            transition left.length >= 32u64 && offset <= left.length - 32u64 {
+                true -> step_avx2(left, right, offset, upper_a, upper_z, case_bit),
+                false -> compare_128_entry(left, right, offset)
+            }
+
+            machine step_avx2(
+                left: @[u8],
+                right: @[u8],
+                offset: u64,
+                upper_a: @|simd|::Lanes<u8, 32>,
+                upper_z: @|simd|::Lanes<u8, 32>,
+                case_bit: @|simd|::Lanes<u8, 32>
+            ) -> bool8
+                requires left.length == right.length && left.length >= 32u64 && offset <= left.length - 32u64
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+                terminates by left.length - offset
+            {
+                let lb: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(left, offset);
+                let rb: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(right, offset);
+                let l_mask: |simd_mask|::Mask<u8, 32> = |simd_mask|::and_u8x32(@|u8x32|::cmp_ge(@lb, upper_a), @|u8x32|::cmp_le(@lb, upper_z));
+                let r_mask: |simd_mask|::Mask<u8, 32> = |simd_mask|::and_u8x32(@|u8x32|::cmp_ge(@rb, upper_a), @|u8x32|::cmp_le(@rb, upper_z));
+                let l_folded: |simd|::Lanes<u8, 32> = |u8x32|::select(@l_mask, @|u8x32|::bit_or(@lb, case_bit), @lb);
+                let r_folded: |simd|::Lanes<u8, 32> = |u8x32|::select(@r_mask, @|u8x32|::bit_or(@rb, case_bit), @rb);
+                let eq_mask: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@l_folded, @r_folded);
+                let eq_bits: u32 = |u8x32|::to_bitmask(@eq_mask);
+                transition eq_bits == 0xFFFFFFFFu32 {
+                    true -> compare_avx2_loop(left, right, offset + 32u64, upper_a, upper_z, case_bit),
+                    false -> false
+                }
+            }
+        }
+    }
+
+    machine compare_128_entry(
+        left: @[u8],
+        right: @[u8],
+        offset: u64
+    ) -> bool8
+        requires left.length == right.length && offset <= left.length
+        reaches none
+    {
+        let upper_a: |simd|::Lanes<u8, 16> = |u8x16|::splat(65u8);
+        let upper_z: |simd|::Lanes<u8, 16> = |u8x16|::splat(90u8);
+        let case_bit: |simd|::Lanes<u8, 16> = |u8x16|::splat(32u8);
+        compare_128_loop(left, right, offset, @upper_a, @upper_z, @case_bit)
+
+        machine compare_128_loop(
+            left: @[u8],
+            right: @[u8],
+            offset: u64,
+            upper_a: @|simd|::Lanes<u8, 16>,
+            upper_z: @|simd|::Lanes<u8, 16>,
+            case_bit: @|simd|::Lanes<u8, 16>
+        ) -> bool8
+            requires left.length == right.length && offset <= left.length
+            reaches none
+            terminates by left.length - offset
+        {
+            transition left.length >= 16u64 && offset <= left.length - 16u64 {
+                true -> step_128(left, right, offset, upper_a, upper_z, case_bit),
+                false -> compare_scalar(left, right, offset)
+            }
+
+            machine step_128(
+                left: @[u8],
+                right: @[u8],
+                offset: u64,
+                upper_a: @|simd|::Lanes<u8, 16>,
+                upper_z: @|simd|::Lanes<u8, 16>,
+                case_bit: @|simd|::Lanes<u8, 16>
+            ) -> bool8
+                requires left.length == right.length && left.length >= 16u64 && offset <= left.length - 16u64
+                reaches none
+                terminates by left.length - offset
+            {
+                let lb: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(left, offset);
+                let rb: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(right, offset);
+                let l_mask: |simd_mask|::Mask<u8, 16> = |simd_mask|::and_u8x16(@|u8x16|::cmp_ge(@lb, upper_a), @|u8x16|::cmp_le(@lb, upper_z));
+                let r_mask: |simd_mask|::Mask<u8, 16> = |simd_mask|::and_u8x16(@|u8x16|::cmp_ge(@rb, upper_a), @|u8x16|::cmp_le(@rb, upper_z));
+                let l_folded: |simd|::Lanes<u8, 16> = |u8x16|::select(@l_mask, @|u8x16|::bit_or(@lb, case_bit), @lb);
+                let r_folded: |simd|::Lanes<u8, 16> = |u8x16|::select(@r_mask, @|u8x16|::bit_or(@rb, case_bit), @rb);
+                let eq_mask: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@l_folded, @r_folded);
+                let same: bool8 = |simd_mask|::all_u8x16(@eq_mask);
+                transition same {
+                    true -> compare_128_loop(left, right, offset + 16u64, upper_a, upper_z, case_bit),
+                    false -> false
+                }
+            }
+        }
+    }
+
+    machine compare_scalar(
+        left: @[u8],
+        right: @[u8],
+        offset: u64
+    ) -> bool8
+        requires left.length == right.length && offset <= left.length
+        reaches none
+        terminates by left.length - offset
+    {
+        transition offset < left.length {
+            true -> step_scalar(left, right, offset),
+            false -> true
+        }
+
+        machine step_scalar(
+            left: @[u8],
+            right: @[u8],
+            offset: u64
+        ) -> bool8
+            requires left.length == right.length && offset < left.length
+            reaches none
+            terminates by left.length - offset
+        {
+            let lb: u8 = left[offset];
+            let rb: u8 = right[offset];
+            let l_low: u8 = match lb >= 65u8 && lb <= 90u8 {
+                true -> lb + 32u8,
+                false -> lb
+            };
+            let r_low: u8 = match rb >= 65u8 && rb <= 90u8 {
+                true -> rb + 32u8,
+                false -> rb
+            };
+            transition l_low == r_low {
+                true -> compare_scalar(left, right, offset + 1u64),
+                false -> false
+            }
+        }
+    }
+}
+
+// SIMD-accelerated ASCII case conversion into a disjoint destination buffer.
+// Converts `A..=Z` -> `a..=z` when `to_upper == false`, or `a..=z` -> `A..=Z` when `to_upper == true`.
+public machine ascii_transform_case_into(
+    input_bytes: @[u8],
+    output_buffer: @mutable [u8],
+    to_upper: bool8
+) -> bool8
+    reaches none
+{
+    transition output_buffer.length < input_bytes.length {
+        true -> false,
+        false -> run_transform(input_bytes, @mutable output_buffer[0u64..input_bytes.length], to_upper)
+    }
+
+    machine run_transform(
+        source: @[u8],
+        destination: @mutable [u8],
+        upper: bool8
+    ) -> bool8
+        requires source.length == destination.length
+        reaches none
+    {
+        let low_bound: u8 = match upper {
+            true -> 97u8,
+            false -> 65u8
+        };
+        let high_bound: u8 = match upper {
+            true -> 122u8,
+            false -> 90u8
+        };
+        let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
+        transition has_avx2 {
+            true -> transform_avx2_entry(source, destination, low_bound, high_bound),
+            false -> transform_128_entry(source, destination, 0u64, low_bound, high_bound)
+        }
+    }
+
+    machine transform_avx2_entry(
+        source: @[u8],
+        destination: @mutable [u8],
+        low_bound: u8,
+        high_bound: u8
+    ) -> bool8
+        requires source.length == destination.length
+        requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+        reaches none
+    {
+        let lo_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(low_bound);
+        let hi_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(high_bound);
+        let flip_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(32u8);
+        transform_avx2_loop(source, destination, 0u64, low_bound, high_bound, @lo_vec, @hi_vec, @flip_vec)
+
+        machine transform_avx2_loop(
+            source: @[u8],
+            destination: @mutable [u8],
+            offset: u64,
+            low_bound: u8,
+            high_bound: u8,
+            lo_vec: @|simd|::Lanes<u8, 32>,
+            hi_vec: @|simd|::Lanes<u8, 32>,
+            flip_vec: @|simd|::Lanes<u8, 32>
+        ) -> bool8
+            requires source.length == destination.length && offset <= source.length
+            requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+            reaches none
+            terminates by source.length - offset
+        {
+            transition source.length >= 32u64 && offset <= source.length - 32u64 {
+                true -> step_avx2(source, destination, offset, low_bound, high_bound, lo_vec, hi_vec, flip_vec),
+                false -> transform_128_entry(source, destination, offset, low_bound, high_bound)
+            }
+
+            machine step_avx2(
+                source: @[u8],
+                destination: @mutable [u8],
+                offset: u64,
+                low_bound: u8,
+                high_bound: u8,
+                lo_vec: @|simd|::Lanes<u8, 32>,
+                hi_vec: @|simd|::Lanes<u8, 32>,
+                flip_vec: @|simd|::Lanes<u8, 32>
+            ) -> bool8
+                requires source.length == destination.length && source.length >= 32u64 && offset <= source.length - 32u64
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+                terminates by source.length - offset
+            {
+                let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(source, offset);
+                let in_range: |simd_mask|::Mask<u8, 32> = |simd_mask|::and_u8x32(@|u8x32|::cmp_ge(@block, lo_vec), @|u8x32|::cmp_le(@block, hi_vec));
+                let converted: |simd|::Lanes<u8, 32> = |u8x32|::select(@in_range, @|u8x32|::bit_xor(@block, flip_vec), @block);
+                |u8x32|::store_slice(destination, offset, @converted);
+                transform_avx2_loop(source, destination, offset + 32u64, low_bound, high_bound, lo_vec, hi_vec, flip_vec)
+            }
+        }
+    }
+
+    machine transform_128_entry(
+        source: @[u8],
+        destination: @mutable [u8],
+        offset: u64,
+        low_bound: u8,
+        high_bound: u8
+    ) -> bool8
+        requires source.length == destination.length && offset <= source.length
+        reaches none
+    {
+        let lo_vec: |simd|::Lanes<u8, 16> = |u8x16|::splat(low_bound);
+        let hi_vec: |simd|::Lanes<u8, 16> = |u8x16|::splat(high_bound);
+        let flip_vec: |simd|::Lanes<u8, 16> = |u8x16|::splat(32u8);
+        transform_128_loop(source, destination, offset, low_bound, high_bound, @lo_vec, @hi_vec, @flip_vec)
+
+        machine transform_128_loop(
+            source: @[u8],
+            destination: @mutable [u8],
+            offset: u64,
+            low_bound: u8,
+            high_bound: u8,
+            lo_vec: @|simd|::Lanes<u8, 16>,
+            hi_vec: @|simd|::Lanes<u8, 16>,
+            flip_vec: @|simd|::Lanes<u8, 16>
+        ) -> bool8
+            requires source.length == destination.length && offset <= source.length
+            reaches none
+            terminates by source.length - offset
+        {
+            transition source.length >= 16u64 && offset <= source.length - 16u64 {
+                true -> step_128(source, destination, offset, low_bound, high_bound, lo_vec, hi_vec, flip_vec),
+                false -> transform_scalar(source, destination, offset, low_bound, high_bound)
+            }
+
+            machine step_128(
+                source: @[u8],
+                destination: @mutable [u8],
+                offset: u64,
+                low_bound: u8,
+                high_bound: u8,
+                lo_vec: @|simd|::Lanes<u8, 16>,
+                hi_vec: @|simd|::Lanes<u8, 16>,
+                flip_vec: @|simd|::Lanes<u8, 16>
+            ) -> bool8
+                requires source.length == destination.length && source.length >= 16u64 && offset <= source.length - 16u64
+                reaches none
+                terminates by source.length - offset
+            {
+                let block: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(source, offset);
+                let in_range: |simd_mask|::Mask<u8, 16> = |simd_mask|::and_u8x16(@|u8x16|::cmp_ge(@block, lo_vec), @|u8x16|::cmp_le(@block, hi_vec));
+                let converted: |simd|::Lanes<u8, 16> = |u8x16|::select(@in_range, @|u8x16|::bit_xor(@block, flip_vec), @block);
+                |u8x16|::store_slice(destination, offset, @converted);
+                transform_128_loop(source, destination, offset + 16u64, low_bound, high_bound, lo_vec, hi_vec, flip_vec)
+            }
+        }
+    }
+
+    machine transform_scalar(
+        source: @[u8],
+        destination: @mutable [u8],
+        offset: u64,
+        low_bound: u8,
+        high_bound: u8
+    ) -> bool8
+        requires source.length == destination.length && offset <= source.length
+        reaches none
+        terminates by source.length - offset
+    {
+        transition offset < source.length {
+            true -> step_scalar(source, destination, offset, low_bound, high_bound),
+            false -> true
+        }
+
+        machine step_scalar(
+            source: @[u8],
+            destination: @mutable [u8],
+            offset: u64,
+            low_bound: u8,
+            high_bound: u8
+        ) -> bool8
+            requires source.length == destination.length && offset < source.length
+            reaches none
+            terminates by source.length - offset
+        {
+            let byte_value: u8 = source[offset];
+            let converted: u8 = match byte_value >= low_bound && byte_value <= high_bound {
+                true -> byte_value ^ 32u8,
+                false -> byte_value
+            };
+            destination[offset] = converted;
+            transform_scalar(source, destination, offset + 1u64, low_bound, high_bound)
+        }
+    }
+}
+
+// SIMD-accelerated in-place ASCII case conversion.
+public machine ascii_transform_case_in_place(
+    buffer: @mutable [u8],
+    to_upper: bool8
+)
+    reaches none
+{
+    let low_bound: u8 = match to_upper {
+        true -> 97u8,
+        false -> 65u8
+    };
+    let high_bound: u8 = match to_upper {
+        true -> 122u8,
+        false -> 90u8
+    };
+    let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
+    transition has_avx2 {
+        true -> transform_avx2_entry(buffer, low_bound, high_bound),
+        false -> transform_128_entry(buffer, 0u64, low_bound, high_bound)
+    }
+
+    machine transform_avx2_entry(
+        target: @mutable [u8],
+        low_bound: u8,
+        high_bound: u8
+    )
+        requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+        reaches none
+    {
+        let lo_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(low_bound);
+        let hi_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(high_bound);
+        let flip_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(32u8);
+        transform_avx2_loop(target, 0u64, low_bound, high_bound, @lo_vec, @hi_vec, @flip_vec)
+
+        machine transform_avx2_loop(
+            target: @mutable [u8],
+            offset: u64,
+            low_bound: u8,
+            high_bound: u8,
+            lo_vec: @|simd|::Lanes<u8, 32>,
+            hi_vec: @|simd|::Lanes<u8, 32>,
+            flip_vec: @|simd|::Lanes<u8, 32>
+        )
+            requires offset <= target.length
+            requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+            reaches none
+            terminates by target.length - offset
+        {
+            transition target.length >= 32u64 && offset <= target.length - 32u64 {
+                true -> step_avx2(target, offset, low_bound, high_bound, lo_vec, hi_vec, flip_vec),
+                false -> transform_128_entry(target, offset, low_bound, high_bound)
+            }
+
+            machine step_avx2(
+                target: @mutable [u8],
+                offset: u64,
+                low_bound: u8,
+                high_bound: u8,
+                lo_vec: @|simd|::Lanes<u8, 32>,
+                hi_vec: @|simd|::Lanes<u8, 32>,
+                flip_vec: @|simd|::Lanes<u8, 32>
+            )
+                requires target.length >= 32u64 && offset <= target.length - 32u64
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+                terminates by target.length - offset
+            {
+                let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(@target [..], offset);
+                let in_range: |simd_mask|::Mask<u8, 32> = |simd_mask|::and_u8x32(@|u8x32|::cmp_ge(@block, lo_vec), @|u8x32|::cmp_le(@block, hi_vec));
+                let converted: |simd|::Lanes<u8, 32> = |u8x32|::select(@in_range, @|u8x32|::bit_xor(@block, flip_vec), @block);
+                |u8x32|::store_slice(target, offset, @converted);
+                transform_avx2_loop(target, offset + 32u64, low_bound, high_bound, lo_vec, hi_vec, flip_vec)
+            }
+        }
+    }
+
+    machine transform_128_entry(
+        target: @mutable [u8],
+        offset: u64,
+        low_bound: u8,
+        high_bound: u8
+    )
+        requires offset <= target.length
+        reaches none
+    {
+        let lo_vec: |simd|::Lanes<u8, 16> = |u8x16|::splat(low_bound);
+        let hi_vec: |simd|::Lanes<u8, 16> = |u8x16|::splat(high_bound);
+        let flip_vec: |simd|::Lanes<u8, 16> = |u8x16|::splat(32u8);
+        transform_128_loop(target, offset, low_bound, high_bound, @lo_vec, @hi_vec, @flip_vec)
+
+        machine transform_128_loop(
+            target: @mutable [u8],
+            offset: u64,
+            low_bound: u8,
+            high_bound: u8,
+            lo_vec: @|simd|::Lanes<u8, 16>,
+            hi_vec: @|simd|::Lanes<u8, 16>,
+            flip_vec: @|simd|::Lanes<u8, 16>
+        )
+            requires offset <= target.length
+            reaches none
+            terminates by target.length - offset
+        {
+            transition target.length >= 16u64 && offset <= target.length - 16u64 {
+                true -> step_128(target, offset, low_bound, high_bound, lo_vec, hi_vec, flip_vec),
+                false -> transform_scalar(target, offset, low_bound, high_bound)
+            }
+
+            machine step_128(
+                target: @mutable [u8],
+                offset: u64,
+                low_bound: u8,
+                high_bound: u8,
+                lo_vec: @|simd|::Lanes<u8, 16>,
+                hi_vec: @|simd|::Lanes<u8, 16>,
+                flip_vec: @|simd|::Lanes<u8, 16>
+            )
+                requires target.length >= 16u64 && offset <= target.length - 16u64
+                reaches none
+                terminates by target.length - offset
+            {
+                let block: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(@target [..], offset);
+                let in_range: |simd_mask|::Mask<u8, 16> = |simd_mask|::and_u8x16(@|u8x16|::cmp_ge(@block, lo_vec), @|u8x16|::cmp_le(@block, hi_vec));
+                let converted: |simd|::Lanes<u8, 16> = |u8x16|::select(@in_range, @|u8x16|::bit_xor(@block, flip_vec), @block);
+                |u8x16|::store_slice(target, offset, @converted);
+                transform_128_loop(target, offset + 16u64, low_bound, high_bound, lo_vec, hi_vec, flip_vec)
+            }
+        }
+    }
+
+    machine transform_scalar(
+        target: @mutable [u8],
+        offset: u64,
+        low_bound: u8,
+        high_bound: u8
+    )
+        requires offset <= target.length
+        reaches none
+        terminates by target.length - offset
+    {
+        transition offset < target.length {
+            true -> step_scalar(target, offset, low_bound, high_bound),
+            false -> {}
+        }
+
+        machine step_scalar(
+            target: @mutable [u8],
+            offset: u64,
+            low_bound: u8,
+            high_bound: u8
+        )
+            requires offset < target.length
+            reaches none
+            terminates by target.length - offset
+        {
+            let byte_value: u8 = target [offset];
+            let converted: u8 = match byte_value >= low_bound && byte_value <= high_bound {
+                true -> byte_value ^ 32u8,
+                false -> byte_value
+            };
+            target [offset] = converted;
+            transform_scalar(target, offset + 1u64, low_bound, high_bound)
+        }
+    }
+}

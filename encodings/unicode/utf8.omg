@@ -1,6 +1,7 @@
 // Layer 1: Zero-allocation UTF-8 boundary inspection, strict scalar decoding,
-// and caller-buffered scalar encoding.
+// caller-buffered scalar encoding, and SIMD-accelerated validation & counting (`reaches none`).
 use operations/integer.omg as integer_format;
+use operations/simd_scan.omg;
 
 public const UNICODE_REPLACEMENT_SCALAR: u32 = 0xFFFDu32;
 public const UNICODE_MAXIMUM_SCALAR: u32 = 0x10FFFFu32;
@@ -385,6 +386,8 @@ public machine format_utf8_scalar(
     }
 }
 
+// SIMD-accelerated UTF-8 validator: skips ASCII runs 32 bytes (AVX2) or 16 bytes
+// (SSE2/NEON/WASM128) at a time and strictly validates every multi-byte sequence.
 public machine validate_utf8(
     input_bytes: @[u8]
 ) -> bool8
@@ -400,8 +403,9 @@ public machine validate_utf8(
         reaches none
         terminates by bytes.length - byte_offset
     {
-        transition byte_offset < bytes.length {
-            true -> step_utf8(bytes, byte_offset),
+        let next_non_ascii: u64 = |simd_scan|::first_non_ascii(bytes, byte_offset);
+        transition next_non_ascii < bytes.length {
+            true -> step_utf8(bytes, next_non_ascii),
             false -> true
         }
 
@@ -427,13 +431,20 @@ public machine validate_utf8(
     }
 }
 
+// Counts Unicode scalars in `input_bytes`. Valid UTF-8 uses the SIMD non-continuation
+// byte counter (32B AVX2 / 16B portable SIMD); malformed UTF-8 falls back to exact
+// per-sequence scalar counting.
 public machine count_utf8_scalars(
     input_bytes: @[u8]
 ) -> u64
     reaches none
     ensures result <= input_bytes.length
 {
-    count_loop(input_bytes, 0u64, 0u64)
+    let is_valid: bool8 = validate_utf8(input_bytes);
+    transition is_valid {
+        true -> |simd_scan|::count_utf8_lead_bytes(input_bytes),
+        false -> count_loop(input_bytes, 0u64, 0u64)
+    }
 
     machine count_loop(
         bytes: @[u8],

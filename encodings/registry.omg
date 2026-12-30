@@ -1,0 +1,883 @@
+// Official WHATWG Encoding Standard label registry and unified 44-encoding dispatch (`reaches none`).
+use {omega}/language/core/collections/slice.omg as slice_ops;
+use encodings/ascii.omg as ascii_ops;
+use encodings/cjk/big5.omg as big5_codec;
+use encodings/cjk/euc_jp.omg as euc_jp_codec;
+use encodings/cjk/euc_kr.omg as euc_kr_codec;
+use encodings/cjk/gb18030.omg as gb18030_codec;
+use encodings/cjk/gbk.omg as gbk_codec;
+use encodings/cjk/iso_2022_jp.omg as iso_2022_jp_codec;
+use encodings/cjk/shift_jis.omg as shift_jis_codec;
+use encodings/domains.omg as encoding_domains;
+use encodings/misc/replacement.omg as replacement_codec;
+use encodings/misc/x_user_defined.omg as x_user_defined_codec;
+use encodings/single_byte/cp437.omg as cp437_codec;
+use encodings/single_byte/ibm866.omg as ibm866_codec;
+use encodings/single_byte/iso8859_10.omg as iso8859_10_codec;
+use encodings/single_byte/iso8859_13.omg as iso8859_13_codec;
+use encodings/single_byte/iso8859_14.omg as iso8859_14_codec;
+use encodings/single_byte/iso8859_15.omg as iso8859_15_codec;
+use encodings/single_byte/iso8859_16.omg as iso8859_16_codec;
+use encodings/single_byte/iso8859_2.omg as iso8859_2_codec;
+use encodings/single_byte/iso8859_3.omg as iso8859_3_codec;
+use encodings/single_byte/iso8859_4.omg as iso8859_4_codec;
+use encodings/single_byte/iso8859_5.omg as iso8859_5_codec;
+use encodings/single_byte/iso8859_6.omg as iso8859_6_codec;
+use encodings/single_byte/iso8859_7.omg as iso8859_7_codec;
+use encodings/single_byte/iso8859_8.omg as iso8859_8_codec;
+use encodings/single_byte/iso8859_8_i.omg as iso8859_8_i_codec;
+use encodings/single_byte/koi8_r.omg as koi8_r_codec;
+use encodings/single_byte/koi8_u.omg as koi8_u_codec;
+use encodings/single_byte/latin1.omg as latin1_codec;
+use encodings/single_byte/macintosh.omg as macintosh_codec;
+use encodings/single_byte/windows1250.omg as windows1250_codec;
+use encodings/single_byte/windows1251.omg as windows1251_codec;
+use encodings/single_byte/windows1252.omg as windows1252_codec;
+use encodings/single_byte/windows1253.omg as windows1253_codec;
+use encodings/single_byte/windows1254.omg as windows1254_codec;
+use encodings/single_byte/windows1255.omg as windows1255_codec;
+use encodings/single_byte/windows1256.omg as windows1256_codec;
+use encodings/single_byte/windows1257.omg as windows1257_codec;
+use encodings/single_byte/windows1258.omg as windows1258_codec;
+use encodings/single_byte/windows874.omg as windows874_codec;
+use encodings/single_byte/x_mac_cyrillic.omg as x_mac_cyrillic_codec;
+use encodings/unicode/utf16.omg as utf16_codec;
+use encodings/unicode/utf32.omg as utf32_codec;
+use encodings/unicode/utf8.omg as utf8_codec;
+
+public data EncodingLookup [copy] {
+    case Found(encoding: |encoding_domains|::EncodingId);
+    case Unknown;
+}
+
+machine match_label_len_2(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "l1") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "l2") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_2 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "l3") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_3 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "l4") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_4 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "l5") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1254 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "l6") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_10 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "l9") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_15 },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_3(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "437") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Cp437 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "866") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Ibm866 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "gbk") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Gbk },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "koi") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Koi8R },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "mac") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Macintosh },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_4(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "big5") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Big5 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "koi8") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Koi8R },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "sjis") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::ShiftJis },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "utf8") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf8 },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_5(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ascii") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cp437") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Cp437 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cp819") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cp866") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Ibm866 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "greek") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_7 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ms932") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::ShiftJis },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ucs-2") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf16Le },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "utf-8") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf8 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-gbk") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Gbk },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_6(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "arabic") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cp1250") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1250 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cp1251") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1251 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cp1252") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cp1253") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1253 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cp1254") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1254 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cp1255") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1255 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cp1256") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1256 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cp1257") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1257 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cp1258") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1258 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csbig5") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Big5 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "euc-jp") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucJp },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "euc-kr") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucKr },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "gb2312") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Gbk },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "greek8") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_7 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "hebrew") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ibm437") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Cp437 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ibm819") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ibm866") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Ibm866 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "koi8-r") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Koi8R },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "koi8-u") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Koi8U },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "koi8_r") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Koi8R },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "korean") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucKr },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "latin1") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "latin2") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_2 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "latin3") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_3 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "latin4") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_4 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "latin5") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1254 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "latin6") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_10 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "utf-16") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf16Le },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "utf-32") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf32Le },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "visual") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-sjis") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::ShiftJis },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_7(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "chinese") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Gbk },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cn-big5") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Big5 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cseuckr") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucKr },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cskoi8r") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Koi8R },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "dos-874") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows874 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "gb18030") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Gb18030 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "gb_2312") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Gbk },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "koi8-ru") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Koi8U },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ksc5601") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucKr },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "logical") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8I },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "tis-620") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows874 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "unicode") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf16Le },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "utf32be") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf32Be },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "utf32le") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf32Le },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_8(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "asmo-708") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csgb2312") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Gbk },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csibm866") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Ibm866 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cyrillic") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_5 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ecma-114") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ecma-118") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_7 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "elot_928") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_7 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso88591") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso88592") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_2 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso88593") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_3 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso88594") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_4 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso88595") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_5 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso88596") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso88597") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_7 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso88598") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso88599") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1254 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ksc_5601") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucKr },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ms_kanji") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::ShiftJis },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "us-ascii") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "utf-16be") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf16Be },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "utf-16le") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf16Le },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "utf-32be") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf32Be },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "utf-32le") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf32Le },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-cp1250") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1250 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-cp1251") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1251 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-cp1252") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-cp1253") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1253 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-cp1254") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1254 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-cp1255") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1255 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-cp1256") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1256 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-cp1257") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1257 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-cp1258") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1258 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-euc-jp") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucJp },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-x-big5") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Big5 },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_9(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csunicode") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf16Le },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-ir-58") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Gbk },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-1") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-2") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_2 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-3") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_3 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-4") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_4 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-5") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_5 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-6") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-7") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_7 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-8") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-9") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1254 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso885910") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_10 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso885911") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows874 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso885913") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_13 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso885914") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_14 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso885915") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_15 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "macintosh") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Macintosh },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "shift-jis") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::ShiftJis },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "shift_jis") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::ShiftJis },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_10(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "big5-hkscs") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Big5 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csshiftjis") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::ShiftJis },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "gb_2312-80") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Gbk },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "hz-gb-2312") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Replacement },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-1") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-2") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_2 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-3") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_3 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-4") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_4 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-5") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_5 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-6") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-7") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_7 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-8") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-9") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1254 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-ir-100") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-ir-101") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_2 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-ir-109") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_3 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-ir-110") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_4 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-ir-126") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_7 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-ir-127") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-ir-138") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-ir-144") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_5 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-ir-148") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1254 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-ir-149") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucKr },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-ir-157") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_10 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-10") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_10 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-11") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows874 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-13") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_13 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-14") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_14 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso8859-15") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_15 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-1") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-2") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_2 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-3") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_3 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-4") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_4 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-5") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_5 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-6") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-7") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_7 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-8") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-9") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1254 },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_11(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csiso2022jp") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso2022Jp },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csiso2022kr") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Replacement },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csiso88596e") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csiso88596i") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csiso88598e") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csiso88598i") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8I },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csisolatin1") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csisolatin2") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_2 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csisolatin3") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_3 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csisolatin4") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_4 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csisolatin5") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1254 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csisolatin6") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_10 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csisolatin9") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_15 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csmacintosh") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Macintosh },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-2022-cn") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Replacement },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-2022-jp") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso2022Jp },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-2022-kr") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Replacement },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-10") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_10 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-11") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows874 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-13") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_13 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-14") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_14 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-15") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_15 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-16") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_16 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-15") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_15 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "replacement") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Replacement },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "unicodefeff") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf16Le },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "unicodefffe") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf16Be },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "windows-31j") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::ShiftJis },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "windows-874") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows874 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "windows-949") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucKr },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-mac-roman") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Macintosh },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_12(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-6-e") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-6-i") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-8-e") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-8-i") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8I },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "sun_eu_greek") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_7 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "windows-1250") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1250 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "windows-1251") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1251 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "windows-1252") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "windows-1253") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1253 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "windows-1254") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1254 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "windows-1255") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1255 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "windows-1256") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1256 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "windows-1257") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1257 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "windows-1258") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1258 },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_13(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csksc56011987") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucKr },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "latin1-strict") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Latin1 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "unicode11utf8") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf8 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "unicode20utf8") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf8 },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_14(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ansi_x3.4-1968") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ks_c_5601-1987") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucKr },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "ks_c_5601-1989") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucKr },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-mac-cyrillic") ->
+            EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::XMacCyrillic },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-user-defined") ->
+            EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::XUserDefined },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_15(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csiso58gb231280") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Gbk },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csisolatingreek") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_7 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-10646-ucs-2") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf16Le },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-2022-cn-ext") ->
+            EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Replacement },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-1:1987") ->
+            EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1252 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-2:1987") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_2 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-3:1988") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_3 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-4:1988") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_4 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-5:1988") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_5 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-6:1987") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-7:1987") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_7 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-8:1988") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso_8859-9:1989") ->
+            EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Windows1254 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-mac-ukrainian") ->
+            EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::XMacCyrillic },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "x-unicode20utf8") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf8 },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_16(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csisolatinarabic") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_6 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csisolatinhebrew") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_8 },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_17(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "iso-8859-1-strict") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Latin1 },
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "unicode-1-1-utf-8") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Utf8 },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_18(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "csisolatincyrillic") ->
+            EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::Iso8859_5 },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+machine match_label_len_19(
+    trimmed_label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let matched: EncodingLookup = match {
+        |ascii_ops|::ascii_equal_ignore_case(trimmed_label, "cseucpkdfmtjapanese") -> EncodingLookup::Found { encoding: |encoding_domains|::EncodingId::EucJp },
+        _ -> EncodingLookup::Unknown
+    };
+    matched
+}
+
+public machine encoding_for_label(
+    label: @[u8]
+) -> EncodingLookup
+    reaches none
+{
+    let trimmed_label: @[u8] = |ascii_ops|::trim_ascii(label);
+    transition trimmed_label.length {
+        2u64 -> match_label_len_2(trimmed_label),
+        3u64 -> match_label_len_3(trimmed_label),
+        4u64 -> match_label_len_4(trimmed_label),
+        5u64 -> match_label_len_5(trimmed_label),
+        6u64 -> match_label_len_6(trimmed_label),
+        7u64 -> match_label_len_7(trimmed_label),
+        8u64 -> match_label_len_8(trimmed_label),
+        9u64 -> match_label_len_9(trimmed_label),
+        10u64 -> match_label_len_10(trimmed_label),
+        11u64 -> match_label_len_11(trimmed_label),
+        12u64 -> match_label_len_12(trimmed_label),
+        13u64 -> match_label_len_13(trimmed_label),
+        14u64 -> match_label_len_14(trimmed_label),
+        15u64 -> match_label_len_15(trimmed_label),
+        16u64 -> match_label_len_16(trimmed_label),
+        17u64 -> match_label_len_17(trimmed_label),
+        18u64 -> match_label_len_18(trimmed_label),
+        19u64 -> match_label_len_19(trimmed_label),
+        _ -> EncodingLookup::Unknown
+    }
+}
+
+public machine encoding_name(
+    encoding: |encoding_domains|::EncodingId
+) -> @[u8]
+    reaches none
+{
+    let name_bytes: @[u8] = match encoding {
+        |encoding_domains|::EncodingId::Utf8 -> "UTF-8",
+        |encoding_domains|::EncodingId::Utf16Le -> "UTF-16LE",
+        |encoding_domains|::EncodingId::Utf16Be -> "UTF-16BE",
+        |encoding_domains|::EncodingId::Utf32Le -> "UTF-32LE",
+        |encoding_domains|::EncodingId::Utf32Be -> "UTF-32BE",
+        |encoding_domains|::EncodingId::Latin1 -> "Latin1",
+        |encoding_domains|::EncodingId::Cp437 -> "CP437",
+        |encoding_domains|::EncodingId::Ibm866 -> "IBM866",
+        |encoding_domains|::EncodingId::Iso8859_2 -> "ISO-8859-2",
+        |encoding_domains|::EncodingId::Iso8859_3 -> "ISO-8859-3",
+        |encoding_domains|::EncodingId::Iso8859_4 -> "ISO-8859-4",
+        |encoding_domains|::EncodingId::Iso8859_5 -> "ISO-8859-5",
+        |encoding_domains|::EncodingId::Iso8859_6 -> "ISO-8859-6",
+        |encoding_domains|::EncodingId::Iso8859_7 -> "ISO-8859-7",
+        |encoding_domains|::EncodingId::Iso8859_8 -> "ISO-8859-8",
+        |encoding_domains|::EncodingId::Iso8859_8I -> "ISO-8859-8-I",
+        |encoding_domains|::EncodingId::Iso8859_10 -> "ISO-8859-10",
+        |encoding_domains|::EncodingId::Iso8859_13 -> "ISO-8859-13",
+        |encoding_domains|::EncodingId::Iso8859_14 -> "ISO-8859-14",
+        |encoding_domains|::EncodingId::Iso8859_15 -> "ISO-8859-15",
+        |encoding_domains|::EncodingId::Iso8859_16 -> "ISO-8859-16",
+        |encoding_domains|::EncodingId::Koi8R -> "KOI8-R",
+        |encoding_domains|::EncodingId::Koi8U -> "KOI8-U",
+        |encoding_domains|::EncodingId::Macintosh -> "macintosh",
+        |encoding_domains|::EncodingId::Windows874 -> "windows-874",
+        |encoding_domains|::EncodingId::Windows1250 -> "windows-1250",
+        |encoding_domains|::EncodingId::Windows1251 -> "windows-1251",
+        |encoding_domains|::EncodingId::Windows1252 -> "windows-1252",
+        |encoding_domains|::EncodingId::Windows1253 -> "windows-1253",
+        |encoding_domains|::EncodingId::Windows1254 -> "windows-1254",
+        |encoding_domains|::EncodingId::Windows1255 -> "windows-1255",
+        |encoding_domains|::EncodingId::Windows1256 -> "windows-1256",
+        |encoding_domains|::EncodingId::Windows1257 -> "windows-1257",
+        |encoding_domains|::EncodingId::Windows1258 -> "windows-1258",
+        |encoding_domains|::EncodingId::XMacCyrillic -> "x-mac-cyrillic",
+        |encoding_domains|::EncodingId::ShiftJis -> "Shift_JIS",
+        |encoding_domains|::EncodingId::EucJp -> "EUC-JP",
+        |encoding_domains|::EncodingId::Iso2022Jp -> "ISO-2022-JP",
+        |encoding_domains|::EncodingId::Gbk -> "GBK",
+        |encoding_domains|::EncodingId::Gb18030 -> "gb18030",
+        |encoding_domains|::EncodingId::Big5 -> "Big5",
+        |encoding_domains|::EncodingId::EucKr -> "EUC-KR",
+        |encoding_domains|::EncodingId::XUserDefined -> "x-user-defined",
+        |encoding_domains|::EncodingId::Replacement -> "replacement"
+    };
+    name_bytes
+}
+
+machine transcode_utf8_identity(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    let valid: bool8 = |utf8_codec|::validate_utf8(input_bytes);
+    transition {
+        valid && input_bytes.length <= output_buffer.length -> copy_valid(input_bytes, output_buffer),
+        valid -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+        _ -> sanitize_loop(input_bytes, 0u64, mode, output_buffer, 0u64, false)
+    }
+
+    machine copy_valid(
+        bytes: @[u8],
+        destination: @mutable [u8]
+    ) -> |encoding_domains|::TranscodeResult
+        requires bytes.length <= destination.length
+        reaches none
+    {
+        _ = |slice_ops|::copy_bytes_range(bytes, destination, 0u64, 0u64, bytes.length);
+        |encoding_domains|::TranscodeResult::Ok { written_length: bytes.length, had_replacements: false }
+    }
+
+    machine sanitize_loop(
+        bytes: @[u8],
+        input_offset: u64,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> |encoding_domains|::TranscodeResult
+        requires input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - input_offset
+    {
+        transition input_offset == bytes.length {
+            true -> |encoding_domains|::TranscodeResult::Ok {
+                    written_length: written_length,
+                    had_replacements: had_replacements
+                },
+            false -> step_sanitize(bytes, input_offset, transcode_mode, destination, written_length, had_replacements)
+        }
+
+        machine step_sanitize(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let decoded: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(bytes, input_offset);
+            transition decoded {
+                |utf8_codec|::DecodeScalarResult::Ok { scalar_value, byte_length } ->
+                    emit_one(bytes, input_offset, byte_length, transcode_mode, destination, written_length, had_replacements, scalar_value),
+                |utf8_codec|::DecodeScalarResult::EndOfInput ->
+                    |encoding_domains|::TranscodeResult::Ok {
+                        written_length: written_length,
+                        had_replacements: had_replacements
+                    },
+                |utf8_codec|::DecodeScalarResult::InvalidSequence { byte_length } ->
+                    handle_bad(bytes, input_offset, byte_length, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine handle_bad(
+            bytes: @[u8],
+            input_offset: u64,
+            byte_length: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition transcode_mode {
+                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                |encoding_domains|::TranscodeMode::Lossy ->
+                    emit_one(bytes, input_offset, byte_length, transcode_mode, destination, written_length, true, |utf8_codec|::UNICODE_REPLACEMENT_SCALAR)
+            }
+        }
+
+        machine emit_one(
+            bytes: @[u8],
+            input_offset: u64,
+            byte_length: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            scalar_value: u32
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let step: u64 = match byte_length > 0u64 && byte_length <= bytes.length - input_offset {
+                true -> byte_length,
+                false -> 1u64
+            };
+            let total_capacity: u64 = destination.length;
+            let encoded: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(scalar_value, @mutable destination[written_length..total_capacity]);
+            transition encoded {
+                |utf8_codec|::EncodeScalarResult::Ok { length } ->
+                    continue_step(bytes, input_offset + step, transcode_mode, destination, written_length, total_capacity, length, had_replacements),
+                |utf8_codec|::EncodeScalarResult::BufferTooSmall -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+                |utf8_codec|::EncodeScalarResult::InvalidScalar -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset }
+            }
+        }
+
+        machine continue_step(
+            bytes: @[u8],
+            next_input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            total_capacity: u64,
+            added_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length <= destination.length && total_capacity == destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition added_length <= total_capacity - written_length {
+                true -> sanitize_loop(bytes, next_input_offset, transcode_mode, destination, written_length + added_length, had_replacements),
+                false -> |encoding_domains|::TranscodeResult::BufferTooSmall
+            }
+        }
+    }
+}
+
+public machine validate_by_encoding(
+    encoding: |encoding_domains|::EncodingId,
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    transition encoding {
+        |encoding_domains|::EncodingId::Utf8 -> |utf8_codec|::validate_utf8(input_bytes),
+        |encoding_domains|::EncodingId::Utf16Le -> |utf16_codec|::validate_utf16_le(input_bytes),
+        |encoding_domains|::EncodingId::Utf16Be -> |utf16_codec|::validate_utf16_be(input_bytes),
+        |encoding_domains|::EncodingId::Utf32Le -> |utf32_codec|::validate_utf32_le(input_bytes),
+        |encoding_domains|::EncodingId::Utf32Be -> |utf32_codec|::validate_utf32_be(input_bytes),
+        |encoding_domains|::EncodingId::Latin1 -> |latin1_codec|::validate_latin1(input_bytes),
+        |encoding_domains|::EncodingId::Cp437 -> |cp437_codec|::validate_cp437(input_bytes),
+        |encoding_domains|::EncodingId::Ibm866 -> |ibm866_codec|::validate_ibm866(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_2 -> |iso8859_2_codec|::validate_iso8859_2(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_3 -> |iso8859_3_codec|::validate_iso8859_3(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_4 -> |iso8859_4_codec|::validate_iso8859_4(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_5 -> |iso8859_5_codec|::validate_iso8859_5(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_6 -> |iso8859_6_codec|::validate_iso8859_6(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_7 -> |iso8859_7_codec|::validate_iso8859_7(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_8 -> |iso8859_8_codec|::validate_iso8859_8(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_8I -> |iso8859_8_i_codec|::validate_iso8859_8_i(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_10 -> |iso8859_10_codec|::validate_iso8859_10(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_13 -> |iso8859_13_codec|::validate_iso8859_13(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_14 -> |iso8859_14_codec|::validate_iso8859_14(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_15 -> |iso8859_15_codec|::validate_iso8859_15(input_bytes),
+        |encoding_domains|::EncodingId::Iso8859_16 -> |iso8859_16_codec|::validate_iso8859_16(input_bytes),
+        |encoding_domains|::EncodingId::Koi8R -> |koi8_r_codec|::validate_koi8_r(input_bytes),
+        |encoding_domains|::EncodingId::Koi8U -> |koi8_u_codec|::validate_koi8_u(input_bytes),
+        |encoding_domains|::EncodingId::Macintosh -> |macintosh_codec|::validate_macintosh(input_bytes),
+        |encoding_domains|::EncodingId::Windows874 -> |windows874_codec|::validate_windows874(input_bytes),
+        |encoding_domains|::EncodingId::Windows1250 -> |windows1250_codec|::validate_windows1250(input_bytes),
+        |encoding_domains|::EncodingId::Windows1251 -> |windows1251_codec|::validate_windows1251(input_bytes),
+        |encoding_domains|::EncodingId::Windows1252 -> |windows1252_codec|::validate_windows1252(input_bytes),
+        |encoding_domains|::EncodingId::Windows1253 -> |windows1253_codec|::validate_windows1253(input_bytes),
+        |encoding_domains|::EncodingId::Windows1254 -> |windows1254_codec|::validate_windows1254(input_bytes),
+        |encoding_domains|::EncodingId::Windows1255 -> |windows1255_codec|::validate_windows1255(input_bytes),
+        |encoding_domains|::EncodingId::Windows1256 -> |windows1256_codec|::validate_windows1256(input_bytes),
+        |encoding_domains|::EncodingId::Windows1257 -> |windows1257_codec|::validate_windows1257(input_bytes),
+        |encoding_domains|::EncodingId::Windows1258 -> |windows1258_codec|::validate_windows1258(input_bytes),
+        |encoding_domains|::EncodingId::XMacCyrillic -> |x_mac_cyrillic_codec|::validate_x_mac_cyrillic(input_bytes),
+        |encoding_domains|::EncodingId::ShiftJis -> |shift_jis_codec|::validate_shift_jis(input_bytes),
+        |encoding_domains|::EncodingId::EucJp -> |euc_jp_codec|::validate_euc_jp(input_bytes),
+        |encoding_domains|::EncodingId::Iso2022Jp -> |iso_2022_jp_codec|::validate_iso_2022_jp(input_bytes),
+        |encoding_domains|::EncodingId::Gbk -> |gbk_codec|::validate_gbk(input_bytes),
+        |encoding_domains|::EncodingId::Gb18030 -> |gb18030_codec|::validate_gb18030(input_bytes),
+        |encoding_domains|::EncodingId::Big5 -> |big5_codec|::validate_big5(input_bytes),
+        |encoding_domains|::EncodingId::EucKr -> |euc_kr_codec|::validate_euc_kr(input_bytes),
+        |encoding_domains|::EncodingId::XUserDefined -> |x_user_defined_codec|::validate_x_user_defined(input_bytes),
+        |encoding_domains|::EncodingId::Replacement -> |replacement_codec|::validate_replacement(input_bytes)
+    }
+}
+
+public machine decode_to_utf8_by_encoding(
+    encoding: |encoding_domains|::EncodingId,
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    transition encoding {
+        |encoding_domains|::EncodingId::Utf8 -> transcode_utf8_identity(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Utf16Le -> |utf16_codec|::utf16_le_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Utf16Be -> |utf16_codec|::utf16_be_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Utf32Le -> |utf32_codec|::utf32_le_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Utf32Be -> |utf32_codec|::utf32_be_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Latin1 -> |latin1_codec|::latin1_to_utf8(input_bytes, output_buffer),
+        |encoding_domains|::EncodingId::Cp437 -> |cp437_codec|::cp437_to_utf8(input_bytes, output_buffer),
+        |encoding_domains|::EncodingId::Ibm866 -> |ibm866_codec|::ibm866_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_2 -> |iso8859_2_codec|::iso8859_2_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_3 -> |iso8859_3_codec|::iso8859_3_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_4 -> |iso8859_4_codec|::iso8859_4_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_5 -> |iso8859_5_codec|::iso8859_5_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_6 -> |iso8859_6_codec|::iso8859_6_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_7 -> |iso8859_7_codec|::iso8859_7_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_8 -> |iso8859_8_codec|::iso8859_8_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_8I -> |iso8859_8_i_codec|::iso8859_8_i_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_10 -> |iso8859_10_codec|::iso8859_10_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_13 -> |iso8859_13_codec|::iso8859_13_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_14 -> |iso8859_14_codec|::iso8859_14_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_15 -> |iso8859_15_codec|::iso8859_15_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_16 -> |iso8859_16_codec|::iso8859_16_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Koi8R -> |koi8_r_codec|::koi8_r_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Koi8U -> |koi8_u_codec|::koi8_u_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Macintosh -> |macintosh_codec|::macintosh_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows874 -> |windows874_codec|::windows874_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1250 -> |windows1250_codec|::windows1250_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1251 -> |windows1251_codec|::windows1251_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1252 -> |windows1252_codec|::windows1252_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1253 -> |windows1253_codec|::windows1253_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1254 -> |windows1254_codec|::windows1254_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1255 -> |windows1255_codec|::windows1255_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1256 -> |windows1256_codec|::windows1256_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1257 -> |windows1257_codec|::windows1257_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1258 -> |windows1258_codec|::windows1258_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::XMacCyrillic -> |x_mac_cyrillic_codec|::x_mac_cyrillic_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::ShiftJis -> |shift_jis_codec|::shift_jis_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::EucJp -> |euc_jp_codec|::euc_jp_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso2022Jp -> |iso_2022_jp_codec|::iso_2022_jp_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Gbk -> |gbk_codec|::gbk_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Gb18030 -> |gb18030_codec|::gb18030_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Big5 -> |big5_codec|::big5_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::EucKr -> |euc_kr_codec|::euc_kr_to_utf8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::XUserDefined -> |x_user_defined_codec|::x_user_defined_to_utf8(input_bytes, output_buffer),
+        |encoding_domains|::EncodingId::Replacement -> |replacement_codec|::replacement_to_utf8(input_bytes, mode, output_buffer)
+    }
+}
+
+public machine encode_from_utf8_by_encoding(
+    encoding: |encoding_domains|::EncodingId,
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    transition encoding {
+        |encoding_domains|::EncodingId::Utf8 -> transcode_utf8_identity(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Utf16Le -> |utf16_codec|::utf8_to_utf16_le(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Utf16Be -> |utf16_codec|::utf8_to_utf16_be(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Utf32Le -> |utf32_codec|::utf8_to_utf32_le(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Utf32Be -> |utf32_codec|::utf8_to_utf32_be(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Latin1 -> |latin1_codec|::utf8_to_latin1(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Cp437 -> |cp437_codec|::utf8_to_cp437(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Ibm866 -> |ibm866_codec|::utf8_to_ibm866(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_2 -> |iso8859_2_codec|::utf8_to_iso8859_2(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_3 -> |iso8859_3_codec|::utf8_to_iso8859_3(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_4 -> |iso8859_4_codec|::utf8_to_iso8859_4(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_5 -> |iso8859_5_codec|::utf8_to_iso8859_5(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_6 -> |iso8859_6_codec|::utf8_to_iso8859_6(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_7 -> |iso8859_7_codec|::utf8_to_iso8859_7(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_8 -> |iso8859_8_codec|::utf8_to_iso8859_8(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_8I -> |iso8859_8_i_codec|::utf8_to_iso8859_8_i(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_10 -> |iso8859_10_codec|::utf8_to_iso8859_10(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_13 -> |iso8859_13_codec|::utf8_to_iso8859_13(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_14 -> |iso8859_14_codec|::utf8_to_iso8859_14(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_15 -> |iso8859_15_codec|::utf8_to_iso8859_15(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso8859_16 -> |iso8859_16_codec|::utf8_to_iso8859_16(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Koi8R -> |koi8_r_codec|::utf8_to_koi8_r(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Koi8U -> |koi8_u_codec|::utf8_to_koi8_u(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Macintosh -> |macintosh_codec|::utf8_to_macintosh(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows874 -> |windows874_codec|::utf8_to_windows874(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1250 -> |windows1250_codec|::utf8_to_windows1250(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1251 -> |windows1251_codec|::utf8_to_windows1251(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1252 -> |windows1252_codec|::utf8_to_windows1252(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1253 -> |windows1253_codec|::utf8_to_windows1253(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1254 -> |windows1254_codec|::utf8_to_windows1254(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1255 -> |windows1255_codec|::utf8_to_windows1255(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1256 -> |windows1256_codec|::utf8_to_windows1256(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1257 -> |windows1257_codec|::utf8_to_windows1257(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Windows1258 -> |windows1258_codec|::utf8_to_windows1258(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::XMacCyrillic -> |x_mac_cyrillic_codec|::utf8_to_x_mac_cyrillic(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::ShiftJis -> |shift_jis_codec|::utf8_to_shift_jis(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::EucJp -> |euc_jp_codec|::utf8_to_euc_jp(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Iso2022Jp -> |iso_2022_jp_codec|::utf8_to_iso_2022_jp(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Gbk -> |gbk_codec|::utf8_to_gbk(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Gb18030 -> |gb18030_codec|::utf8_to_gb18030(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Big5 -> |big5_codec|::utf8_to_big5(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::EucKr -> |euc_kr_codec|::utf8_to_euc_kr(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::XUserDefined -> |x_user_defined_codec|::utf8_to_x_user_defined(input_bytes, mode, output_buffer),
+        |encoding_domains|::EncodingId::Replacement -> |replacement_codec|::utf8_to_replacement(input_bytes, mode, output_buffer)
+    }
+}

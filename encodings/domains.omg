@@ -1,24 +1,113 @@
-// Layer 2: Zero-cost nominal encoding domains, BOM detection, and shared transcoding types.
+// Zero-cost nominal encoding domains for all 44 supported encodings
+// (complete WHATWG Encoding Standard + Latin-1, CP437, UTF-32LE/BE),
+// BOM detection, EncodingId enum, and shared transcoding result types (`reaches none`).
 use {omega}/language/core/collections/byte_observation.omg;
 
 // Canonical UTF-8 slice domain verified by the compiler's `valid_utf8` byte predicate.
 public domain[u8]::Utf8 requires |byte_observation|::valid_utf8(@self [..]);
 
 // Zero-cost borrowed byte-slice carrier for nominal non-UTF-8 encoding domains.
-// Holds no runtime tag or extra metadata beyond the borrowed slice fat pointer.
 public data EncodedBytes<'backing> [copy] {
     bytes: @'backing [u8];
 }
 
+// Unicode encodings
 public domain EncodedBytes::Utf16Le;
 public domain EncodedBytes::Utf16Be;
 public domain EncodedBytes::Utf32Le;
 public domain EncodedBytes::Utf32Be;
+
+// Single-byte encodings (27 WHATWG tables + ISO-8859-8-I + Latin-1 + CP437)
 public domain EncodedBytes::Latin1;
-public domain EncodedBytes::Windows1252;
 public domain EncodedBytes::Cp437;
+public domain EncodedBytes::Ibm866;
+public domain EncodedBytes::Iso8859_2;
+public domain EncodedBytes::Iso8859_3;
+public domain EncodedBytes::Iso8859_4;
+public domain EncodedBytes::Iso8859_5;
+public domain EncodedBytes::Iso8859_6;
+public domain EncodedBytes::Iso8859_7;
+public domain EncodedBytes::Iso8859_8;
+public domain EncodedBytes::Iso8859_8I;
+public domain EncodedBytes::Iso8859_10;
+public domain EncodedBytes::Iso8859_13;
+public domain EncodedBytes::Iso8859_14;
+public domain EncodedBytes::Iso8859_15;
+public domain EncodedBytes::Iso8859_16;
+public domain EncodedBytes::Koi8R;
+public domain EncodedBytes::Koi8U;
+public domain EncodedBytes::Macintosh;
+public domain EncodedBytes::Windows874;
+public domain EncodedBytes::Windows1250;
+public domain EncodedBytes::Windows1251;
+public domain EncodedBytes::Windows1252;
+public domain EncodedBytes::Windows1253;
+public domain EncodedBytes::Windows1254;
+public domain EncodedBytes::Windows1255;
+public domain EncodedBytes::Windows1256;
+public domain EncodedBytes::Windows1257;
+public domain EncodedBytes::Windows1258;
+public domain EncodedBytes::XMacCyrillic;
+
+// CJK multi-byte & stateful encodings
 public domain EncodedBytes::ShiftJis;
 public domain EncodedBytes::EucJp;
+public domain EncodedBytes::Iso2022Jp;
+public domain EncodedBytes::Gbk;
+public domain EncodedBytes::Gb18030;
+public domain EncodedBytes::Big5;
+public domain EncodedBytes::EucKr;
+
+// Miscellaneous WHATWG encodings
+public domain EncodedBytes::XUserDefined;
+public domain EncodedBytes::Replacement;
+
+public data EncodingId [copy] {
+    case Utf8;
+    case Utf16Le;
+    case Utf16Be;
+    case Utf32Le;
+    case Utf32Be;
+    case Latin1;
+    case Cp437;
+    case Ibm866;
+    case Iso8859_2;
+    case Iso8859_3;
+    case Iso8859_4;
+    case Iso8859_5;
+    case Iso8859_6;
+    case Iso8859_7;
+    case Iso8859_8;
+    case Iso8859_8I;
+    case Iso8859_10;
+    case Iso8859_13;
+    case Iso8859_14;
+    case Iso8859_15;
+    case Iso8859_16;
+    case Koi8R;
+    case Koi8U;
+    case Macintosh;
+    case Windows874;
+    case Windows1250;
+    case Windows1251;
+    case Windows1252;
+    case Windows1253;
+    case Windows1254;
+    case Windows1255;
+    case Windows1256;
+    case Windows1257;
+    case Windows1258;
+    case XMacCyrillic;
+    case ShiftJis;
+    case EucJp;
+    case Iso2022Jp;
+    case Gbk;
+    case Gb18030;
+    case Big5;
+    case EucKr;
+    case XUserDefined;
+    case Replacement;
+}
 
 public data BomKind [copy] {
     case None;
@@ -45,6 +134,13 @@ public data TranscodeResult [copy] {
     case BufferTooSmall;
 }
 
+// Generic admitted-view wrapper for nominal domain types (`Admitted<EncodedBytes<'backing> in ShiftJis>`).
+public data Admitted<View [copy]> [copy] {
+    case Valid(view: View);
+    case Invalid;
+}
+
+// Named admission result types for primary encodings (convenience aliases).
 public data AdmittedUtf8<'backing> [copy] {
     case Valid(bytes: @'backing [u8] in Utf8);
     case Invalid;
@@ -82,6 +178,31 @@ public data AdmittedShiftJis<'backing> [copy] {
 
 public data AdmittedEucJp<'backing> [copy] {
     case Valid(view: EncodedBytes<'backing> in EucJp);
+    case Invalid;
+}
+
+public data AdmittedIso2022Jp<'backing> [copy] {
+    case Valid(view: EncodedBytes<'backing> in Iso2022Jp);
+    case Invalid;
+}
+
+public data AdmittedGbk<'backing> [copy] {
+    case Valid(view: EncodedBytes<'backing> in Gbk);
+    case Invalid;
+}
+
+public data AdmittedGb18030<'backing> [copy] {
+    case Valid(view: EncodedBytes<'backing> in Gb18030);
+    case Invalid;
+}
+
+public data AdmittedBig5<'backing> [copy] {
+    case Valid(view: EncodedBytes<'backing> in Big5);
+    case Invalid;
+}
+
+public data AdmittedEucKr<'backing> [copy] {
+    case Valid(view: EncodedBytes<'backing> in EucKr);
     case Invalid;
 }
 
@@ -201,6 +322,69 @@ public machine euc_jp_as_bytes<'backing>(
     reaches none
 {
     let unwrapped: EncodedBytes<'backing> = encoded_view as - EucJp;
+    unwrapped.bytes
+}
+
+public machine iso_2022_jp_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in Iso2022Jp
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - Iso2022Jp;
+    unwrapped.bytes
+}
+
+public machine gbk_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in Gbk
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - Gbk;
+    unwrapped.bytes
+}
+
+public machine gb18030_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in Gb18030
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - Gb18030;
+    unwrapped.bytes
+}
+
+public machine big5_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in Big5
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - Big5;
+    unwrapped.bytes
+}
+
+public machine euc_kr_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in EucKr
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - EucKr;
+    unwrapped.bytes
+}
+
+public machine as_x_user_defined<'backing>(
+    input_bytes: @'backing [u8]
+) -> EncodedBytes<'backing> in XUserDefined
+    reaches none
+{
+    let wrapped: EncodedBytes<'backing> = EncodedBytes { bytes: input_bytes };
+    wrapped as + XUserDefined
+}
+
+public machine x_user_defined_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in XUserDefined
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - XUserDefined;
     unwrapped.bytes
 }
 
