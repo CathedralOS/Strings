@@ -33,6 +33,8 @@ Strings/
 │   └── ucd/                              # Packed .rodata Unicode 18.0.0 UCD tables
 │       ├── case_folding.omg              # CaseFolding.txt (C + S) across all planes
 │       ├── grapheme.omg                  # GraphemeBreakProperty + Extended_Pictographic + InCB
+│       ├── alias_data.omg                # Unicode category and script spellings
+│       ├── aliases.omg                   # Exact property value alias lookup
 │       ├── identifier_data.omg           # Shared property pages and directory
 │       ├── identifiers.omg               # UAX #31 ID_Start and ID_Continue
 │       ├── UNICODE-LICENSE.txt           # Unicode data license
@@ -158,6 +160,34 @@ table offline. See the [Unicode license](operations/ucd/UNICODE-LICENSE.txt).
 mkdir -p build
 curl -fL https://www.unicode.org/Public/18.0.0/ucd/DerivedCoreProperties.txt -o build/DerivedCoreProperties.txt
 python3 tools/generate_identifiers.py --check build/DerivedCoreProperties.txt
+omega build --compare-tests --group UnicodeUcdTests::run build.omg
+```
+
+### Exact property value aliases
+
+Use [aliases.omg](operations/ucd/aliases.omg) to check a UTF-8 name
+against Unicode 18.0.0 property values without allocating. The functions
+take a borrowed byte slice and return `bool8`.
+
+- `general_category` recognizes 80 spellings for 38 categories, including
+  `Lu`, `Uppercase_Letter` and aliases such as `digit`.
+- `script` recognizes 351 spellings for 179 Script values, including
+  `Latn`, `Latin` and `Qaai`. Script_Extensions uses the same names.
+
+Matching is exact. Case changes, inserted spaces and replacement of an
+underscore with a hyphen change the input. The caller decides which
+property names are legal in its grammar. These functions only check
+value names. They do not determine the properties of a code point.
+
+The [generator](tools/generate_aliases.py) checks the source digest
+and unpacks every directory entry to verify the complete set. Each
+directory indexes length-prefixed spellings by their first ASCII byte.
+The tables build offline under the [Unicode license](operations/ucd/UNICODE-LICENSE.txt).
+
+```sh
+mkdir -p build
+curl -fL https://www.unicode.org/Public/18.0.0/ucd/PropertyValueAliases.txt -o build/PropertyValueAliases.txt
+python3 tools/generate_aliases.py --check build/PropertyValueAliases.txt
 omega build --compare-tests --group UnicodeUcdTests::run build.omg
 ```
 

@@ -3,6 +3,7 @@
 use {omega}/language/core/collections/slice.omg as slice_ops;
 use operations/unicode.omg as unicode_ops;
 use operations/ucd/identifiers.omg;
+use operations/ucd/aliases.omg;
 
 public trait UnicodeUcdTests {
     machine run()
@@ -182,4 +183,35 @@ public machine test_identifier_properties()
     require_identifier(0x10ffff, false, false);
     require_identifier(0x110000, false, false);
     require_identifier(0xffffffff, false, false);
+}
+
+public machine test_exact_property_aliases()
+    satisfies UnicodeUcdTests::run
+    crashes? Trap
+{
+    require_true(|aliases|::general_category("L"));
+    require_true(|aliases|::general_category("Lu"));
+    require_true(|aliases|::general_category("Uppercase_Letter"));
+    require_true(|aliases|::general_category("Combining_Mark"));
+    require_true(|aliases|::general_category("cntrl"));
+    require_true(|aliases|::general_category("digit"));
+    require_true(|aliases|::general_category("punct"));
+    require_true(!|aliases|::general_category(""));
+    require_true(!|aliases|::general_category("Uppercase Letter"));
+    require_true(!|aliases|::general_category("upperCASE_letter"));
+    require_true(!|aliases|::general_category("Latin"));
+    require_true(!|aliases|::general_category("Letter_"));
+    require_true(|aliases|::script("Latin"));
+    require_true(|aliases|::script("Latn"));
+    require_true(|aliases|::script("Old_Italic"));
+    require_true(|aliases|::script("Qaac"));
+    require_true(|aliases|::script("Qaai"));
+    require_true(|aliases|::script("Zzzz"));
+    require_true(!|aliases|::script("Lu"));
+    require_true(!|aliases|::script("Old-Italic"));
+    require_true(!|aliases|::script("latn"));
+    require_true(!|aliases|::script("Lat"));
+    require_true(!|aliases|::script("Latin "));
+    require_true(!|aliases|::script("9"));
+    require_true(!|aliases|::script("β"));
 }

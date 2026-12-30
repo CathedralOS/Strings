@@ -1,0 +1,75 @@
+use operations/ucd/alias_data.omg;
+
+// Exact, case-sensitive PropertyValueAliases spellings. Consumers
+// requiring Unicode loose matching must normalize separately.
+public machine general_category(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    lookup(name, |alias_data|::gc_directory(), |alias_data|::gc_entries())
+}
+
+// Script_Extensions uses the same values as Script.
+public machine script(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    lookup(name, |alias_data|::sc_directory(), |alias_data|::sc_entries())
+}
+
+// Two big-endian offsets delimit the bucket for the first ASCII byte.
+machine lookup(
+    name: @[u8],
+    directory: @[u8],
+    entries: @[u8]
+) -> bool8
+    reaches none
+{
+    let first: u64 = match name.length > 0 {
+        true -> name[0] as u64,
+        false -> 0
+    };
+    let found: bool8 = match {
+        first < 65 || first > 122 -> false,
+        _ -> {
+            let slot: u64 = (first - 65) * 2;
+            match slot + 3 < directory.length {
+                false -> false,
+                true -> {
+                    let start: u64 = (directory[slot] as u64) * 256 + (directory[slot + 1] as u64);
+                    let end: u64 = (directory[slot + 2] as u64) * 256 + (directory[slot + 3] as u64);
+                    match start < end && end <= entries.length {
+                        true -> in_bucket(name, @entries[start..end], 0),
+                        false -> false
+                    }
+                }
+            }
+        }
+    };
+    found
+}
+
+machine in_bucket(
+    name: @[u8],
+    entries: @[u8],
+    i: u64
+) -> bool8
+    requires i <= entries.length
+    terminates by entries.length - i
+    reaches none
+{
+    let found: bool8 = match i == entries.length {
+        true -> false,
+        false -> {
+            let size: u64 = entries[i] as u64;
+            match {
+                size >= entries.length - i -> false,
+                size == name.length && @entries[i + 1..i + 1 + size] == name -> true,
+                _ -> in_bucket(name, entries, i + 1 + size)
+            }
+        }
+    };
+    found
+}
