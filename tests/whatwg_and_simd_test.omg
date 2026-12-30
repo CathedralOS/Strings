@@ -576,3 +576,45 @@ public machine test_whatwg_registry_labels()
     require_true(|slice_ops|::bytes_equal(|encoding_registry|::encoding_name(|encoding_domains|::EncodingId::Gb18030), "gb18030"));
     require_true(|slice_ops|::bytes_equal(|encoding_registry|::encoding_name(|encoding_domains|::EncodingId::Iso8859_8I), "ISO-8859-8-I"));
 }
+
+// Encoding Standard, gb18030 decoder, steps for end-of-queue,
+// restoration of malformed tails and unmapped four-byte pointers.
+machine check_gb18030_recovery(
+    input: @[u8],
+    expected: @[u8]
+)
+    crashes? Trap
+{
+    mutable output: [u8; 16];
+    require_true(
+        match |gb18030_codec|::gb18030_to_utf8(input, |encoding_domains|::TranscodeMode::Lossy, @mutable output[..]) {
+            |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } ->
+                had_replacements && written_length == expected.length && written_length <= output.length && |slice_ops|::bytes_equal(
+                    @output[..written_length],
+                    expected
+                ),
+            _ -> false
+        }
+    );
+}
+
+public machine test_gb18030_recovery()
+    satisfies WhatwgAndSimdTests::run
+    crashes? Trap
+{
+    check_gb18030_recovery("\x81", "\xef\xbf\xbd");
+    check_gb18030_recovery("\x81\x30", "\xef\xbf\xbd");
+    check_gb18030_recovery("\x81\x30\x81", "\xef\xbf\xbd");
+    check_gb18030_recovery("\x81\x30\x41", "\xef\xbf\xbd\x30\x41");
+    check_gb18030_recovery("\x81\x30\x81\x41", "\xef\xbf\xbd\x30\xe4\xb8\x84");
+    check_gb18030_recovery("\x84\x31\xa5\x30", "\xef\xbf\xbd");
+    check_gb18030_recovery("\xfe\x39\xfe\x39!", "\xef\xbf\xbd!");
+    mutable output: [u8; 4];
+    require_true(
+        match |gb18030_codec|::gb18030_to_utf8("A\x81\x30", |encoding_domains|::TranscodeMode::Strict, @mutable output[..]) {
+            |encoding_domains|::TranscodeResult::InvalidInput { byte_offset } -> byte_offset == 1,
+            _ -> false
+        }
+    );
+    require_true(|gb18030_codec|::gb18030_to_utf8("\x81\x30", |encoding_domains|::TranscodeMode::Lossy, @mutable output[..2]) in |encoding_domains|::TranscodeResult::BufferTooSmall);
+}
