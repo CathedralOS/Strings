@@ -173,7 +173,9 @@ public machine test_identifier_properties()
     require_identifier(0x1f4a9, false, false);
     require_identifier(0x3d000, true, true);
     require_identifier(0x3fbff, true, true);
-    require_identifier(0x3fc00, false, false);
+    require_identifier(0x3fc00, true, true);
+    require_identifier(0x3fc3f, true, true);
+    require_identifier(0x3fc40, false, false);
     require_identifier(0xe0100, false, true);
     require_identifier(0xe01ef, false, true);
     require_identifier(0xe01f0, false, false);
