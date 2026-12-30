@@ -87,11 +87,31 @@ public machine test_simd_boundaries_and_case_transforms()
     |ascii_ops|::make_ascii_uppercase(@mutable scratch[..]);
     require_true(|slice_ops|::bytes_equal(@scratch[..], @upper_72[..]));
 
-    // Non-ASCII byte injected at positions 0, 15, 16, 31, 32, 63, 71
+    // Check relative starts on both sides of scalar, portable SIMD
+    // and AVX2 dispatch boundaries. The index is always absolute.
     scratch[32u64] = 0xC3u8;
     require_true(!|ascii_ops|::is_ascii(@scratch[..]));
     require_true(|simd_scan|::first_non_ascii(@scratch[..], 0u64) == 32u64);
     require_true(|simd_scan|::first_non_ascii(@scratch[..], 33u64) == 72u64);
+    require_true(|simd_scan|::first_non_ascii(@scratch[..], 72u64) == 72u64);
+    require_true(|simd_scan|::first_non_ascii(@scratch[..], 32u64) == 32u64);
+    require_true(|simd_scan|::first_non_ascii(@scratch[..], 17u64) == 32u64);
+    require_true(|simd_scan|::first_non_ascii(@scratch[..], 16u64) == 32u64);
+    require_true(|simd_scan|::first_non_ascii(@scratch[..64], 16u64) == 32u64);
+    require_true(|simd_scan|::first_non_ascii(@scratch[..63], 16u64) == 32u64);
+    require_true(|simd_scan|::first_non_ascii(@scratch[..33], 18u64) == 32u64);
+    require_true(|simd_scan|::first_non_ascii(@scratch[..33], 17u64) == 32u64);
+    require_true(|simd_scan|::first_non_ascii(@scratch[..32], 17u64) == 32u64);
+
+    mutable long_run: [u8; 193];
+    |slice_ops|::fill_bytes(@mutable long_run[..], 0x41u8);
+    require_true(|simd_scan|::first_non_ascii(@long_run[..], 1u64) == 193u64);
+    long_run[192u64] = 0x80u8;
+    require_true(|simd_scan|::first_non_ascii(@long_run[..], 1u64) == 192u64);
+    long_run[129u64] = 0xFFu8;
+    require_true(|simd_scan|::first_non_ascii(@long_run[..161], 1u64) == 129u64);
+    require_true(|simd_scan|::first_non_ascii(@long_run[..160], 1u64) == 129u64);
+    require_true(|simd_scan|::first_non_ascii(@long_run[..], 2u64) == 129u64);
 
     // SIMD UTF-8 validation & scalar counting across 40B ASCII + multi-byte suffix
     let utf8_long: [u8; 43] = [
