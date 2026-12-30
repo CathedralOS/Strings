@@ -2,19 +2,44 @@
 
 Zero-allocation, proof-checked string, encoding, and Unicode library for Omega (`CathedralOS/Strings`).
 
-Layers 1, 2, and 3 are **100% `reaches none`**, depend solely on `{omega}/language/core/...` with **zero `{system}` imports**, use caller-provided `@mutable [u8]` buffers, and run identically across freestanding kernels (`Cathedral`), UEFI, WebAssembly, and hosted targets.
+Every module in `encodings/`, `operations/`, and `buffers/` is **100% `reaches none`**, depends solely on `{omega}/language/core/...` with **zero `{system}` imports**, operates over caller-provided `@mutable [u8]` buffers, and runs identically across freestanding kernels (`Cathedral`), UEFI, WebAssembly, and hosted targets.
 
-## Architecture
+## Repository Layout
 
-| Layer | Modules | Dependencies | Guarantees |
-| --- | --- | --- | --- |
-| **Layer 1** (Zero-alloc, zero-table) | `ascii.omg`, `search.omg`, `integer.omg`, `writer.omg`, `utf8.omg` | `{omega}/language/core/...` only | `reaches none`, no heap allocation, explicit `terminates by` ranking, exact bounds proofs |
-| **Layer 2** (Table-driven encodings & Unicode) | `encoding/domains.omg`, `encoding/utf16.omg`, `encoding/utf32.omg`, `encoding/single_byte.omg`, `encoding/japanese.omg`, `encoding/jis0208_tables.omg`, `unicode.omg` | Layer 1 + `{omega}/language/core/...` | `reaches none`, caller-buffered transcoding (`Strict` & `Lossy`), zero-cost nominal encoding domains, full JIS X 0208 (6,879 characters) |
-| **Layer 3** (Caller-backed builder) | `builder.omg` | Layer 1 + `encoding/domains.omg` | `reaches none`, maintains valid UTF-8 across every append, sticky overflow tracking |
+```text
+build.omg
+README.md
+encodings/
+  domains.omg          # nominal domains (Utf8, Utf16Le/Be, ...), BOM detection, TranscodeMode/Result
+  ascii.omg            # ASCII classification, case ops, case-insensitive compare, trim
+  utf8.omg             # UTF-8 validation, scalar encode/decode, char boundaries
+  utf16.omg            # UTF-16LE / UTF-16BE validation & UTF-8 transcoding
+  utf32.omg            # UTF-32LE / UTF-32BE validation & UTF-8 transcoding
+  latin1.omg           # ISO-8859-1 validation & UTF-8 transcoding
+  windows1252.omg      # Windows-1252 validation & UTF-8 transcoding
+  cp437.omg            # IBM PC CP437 validation & UTF-8 transcoding
+  shift_jis.omg        # Shift-JIS validation & UTF-8 transcoding
+  euc_jp.omg           # EUC-JP validation & UTF-8 transcoding
+  tables/
+    jis0208.omg        # 94x94 JIS X 0208 forward/reverse lookup tables
+operations/
+  search.omg           # find_bytes, find_last_byte, split_once_byte, split_once_bytes
+  integer.omg          # parse_u64/i64/hex/radix, format_u64/i64/hex/hex_padded
+  unicode.omg          # case folding, UAX #29 grapheme boundaries, Latin-1 normalization
+buffers/
+  writer.omg           # BufferCursor over caller @mutable [u8]
+  builder.omg          # Utf8Builder over caller @mutable [u8]
+tests/
+  encodings_test.omg
+  operations_test.omg
+  buffers_test.omg
+```
+
+Each legacy encoding lives in its own module so consumers only compile the codecs and lookup tables they actually import.
 
 ## Zero-Cost Encoding Domains
 
-`encoding/domains.omg` attaches static encoding identities with zero runtime tag or storage overhead so incompatible encodings cannot be mixed at compile time:
+`encodings/domains.omg` attaches static encoding identities with zero runtime tag or storage overhead so incompatible encodings cannot be mixed at compile time:
 
 - `[u8]::Utf8` — verified by the compiler's `valid_utf8(@self[..])` byte observation predicate (`@[u8] in Utf8`).
 - `EncodedBytes<'backing>` — single-field `[copy]` borrowed slice view carrying nominal domains:
@@ -27,30 +52,34 @@ Each multi-byte or restricted encoding provides `validate_*` and `admit_*` machi
 
 ## Module Reference
 
-### Layer 1
-- **`ascii.omg`**: `is_ascii_digit`, `is_ascii_hex_digit`, `is_ascii_alpha`, `is_ascii_alphanumeric`, `is_ascii_whitespace`, `to_ascii_lower`, `to_ascii_upper`, `ascii_equal_ignore_case`, `trim_ascii_start`, `trim_ascii_end`, `trim_ascii`.
-- **`search.omg`**: `SplitBytes<'backing>`, `find_bytes`, `find_last_byte`, `split_once_byte`, `split_once_bytes`.
-- **`integer.omg`**: `ParseUnsignedResult`, `ParseSignedResult`, `FormatResult`, `parse_u64`, `parse_i64`, `parse_u64_hex`, `parse_u64_radix`, `format_u64`, `format_i64`, `format_u64_hex`, `format_u64_hex_padded`.
-- **`writer.omg`**: `BufferCursor`, `cursor_new`, `cursor_written`, `write_byte`, `write_bytes`, `write_u64`, `write_i64`, `write_hex`, `write_hex_padded`.
-- **`utf8.omg`**: `DecodeScalarResult`, `EncodeScalarResult`, `UNICODE_REPLACEMENT_SCALAR`, `UNICODE_MAXIMUM_SCALAR`, `is_valid_unicode_scalar`, `utf8_encoded_length`, `utf8_sequence_length`, `is_utf8_char_boundary`, `floor_utf8_boundary`, `prev_utf8_boundary`, `decode_utf8_scalar`, `encode_utf8_scalar`, `format_utf8_scalar`, `validate_utf8`, `count_utf8_scalars`.
+### `encodings/`
+- **`encodings/domains.omg`**: Encoding domains (`Utf8`, `Utf16Le`, `Utf16Be`, `Utf32Le`, `Utf32Be`, `Latin1`, `Windows1252`, `Cp437`, `ShiftJis`, `EucJp`), `EncodedBytes<'backing>`, `Admitted*<'backing>`, `BomKind`, `BomDetection`, `detect_bom`, `TranscodeMode` (`Strict` / `Lossy`), `TranscodeResult`.
+- **`encodings/ascii.omg`**: `is_ascii_digit`, `is_ascii_hex_digit`, `is_ascii_alpha`, `is_ascii_alphanumeric`, `is_ascii_whitespace`, `to_ascii_lower`, `to_ascii_upper`, `ascii_equal_ignore_case`, `trim_ascii_start`, `trim_ascii_end`, `trim_ascii`.
+- **`encodings/utf8.omg`**: `DecodeScalarResult`, `EncodeScalarResult`, `UNICODE_REPLACEMENT_SCALAR`, `UNICODE_MAXIMUM_SCALAR`, `is_valid_unicode_scalar`, `utf8_encoded_length`, `utf8_sequence_length`, `is_utf8_char_boundary`, `floor_utf8_boundary`, `prev_utf8_boundary`, `decode_utf8_scalar`, `encode_utf8_scalar`, `format_utf8_scalar`, `validate_utf8`, `count_utf8_scalars`.
+- **`encodings/utf16.omg`**: `validate_utf16_le`, `validate_utf16_be`, `admit_utf16_le`, `admit_utf16_be`, `utf16_le_to_utf8`, `utf16_be_to_utf8`, `utf8_to_utf16_le`, `utf8_to_utf16_be`.
+- **`encodings/utf32.omg`**: `validate_utf32_le`, `validate_utf32_be`, `admit_utf32_le`, `admit_utf32_be`, `utf32_le_to_utf8`, `utf32_be_to_utf8`, `utf8_to_utf32_le`, `utf8_to_utf32_be`.
+- **`encodings/latin1.omg`**: `validate_latin1`, `latin1_to_utf8`, `utf8_to_latin1`.
+- **`encodings/windows1252.omg`**: `validate_windows1252`, `admit_windows1252`, `windows1252_to_utf8`, `utf8_to_windows1252`.
+- **`encodings/cp437.omg`**: `validate_cp437`, `cp437_to_utf8`, `utf8_to_cp437`.
+- **`encodings/shift_jis.omg`**: `validate_shift_jis`, `admit_shift_jis`, `shift_jis_to_utf8`, `utf8_to_shift_jis`.
+- **`encodings/euc_jp.omg`**: `validate_euc_jp`, `admit_euc_jp`, `euc_jp_to_utf8`, `utf8_to_euc_jp`.
+- **`encodings/tables/jis0208.omg`**: Full 94×94 JIS X 0208 Level 1 & Level 2 forward/reverse tables shared by `shift_jis.omg` and `euc_jp.omg`.
 
-### Layer 2
-- **`encoding/domains.omg`**: Encoding domains (`Utf8`, `Utf16Le`, `Utf16Be`, `Utf32Le`, `Utf32Be`, `Latin1`, `Windows1252`, `Cp437`, `ShiftJis`, `EucJp`), `EncodedBytes<'backing>`, `Admitted*<'backing>`, `BomKind`, `BomDetection`, `detect_bom`, `TranscodeMode` (`Strict` / `Lossy`), `TranscodeResult`.
-- **`encoding/utf16.omg`**: `validate_utf16_le`, `validate_utf16_be`, `admit_utf16_le`, `admit_utf16_be`, `utf16_le_to_utf8`, `utf16_be_to_utf8`, `utf8_to_utf16_le`, `utf8_to_utf16_be`.
-- **`encoding/utf32.omg`**: `validate_utf32_le`, `validate_utf32_be`, `admit_utf32_le`, `admit_utf32_be`, `utf32_le_to_utf8`, `utf32_be_to_utf8`, `utf8_to_utf32_le`, `utf8_to_utf32_be`.
-- **`encoding/single_byte.omg`**: `validate_latin1`, `latin1_to_utf8`, `utf8_to_latin1`, `validate_windows1252`, `admit_windows1252`, `windows1252_to_utf8`, `utf8_to_windows1252`, `validate_cp437`, `cp437_to_utf8`, `utf8_to_cp437`.
-- **`encoding/japanese.omg`**: `validate_shift_jis`, `admit_shift_jis`, `shift_jis_to_utf8`, `utf8_to_shift_jis`, `validate_euc_jp`, `admit_euc_jp`, `euc_jp_to_utf8`, `utf8_to_euc_jp` (half-width Katakana + full 94x94 JIS X 0208 Level 1 & Level 2 tables in `encoding/jis0208_tables.omg`).
-- **`unicode.omg`**: `fold_unicode_scalar`, `utf8_equal_ignore_case_basic`, `next_grapheme_boundary`, `prev_grapheme_boundary`, `CanonicalDecomposition`, `CanonicalComposition`, `decompose_latin1_scalar`, `compose_latin1_pair`.
+### `operations/`
+- **`operations/search.omg`**: `SplitBytes<'backing>`, `find_bytes`, `find_last_byte`, `split_once_byte`, `split_once_bytes`.
+- **`operations/integer.omg`**: `ParseUnsignedResult`, `ParseSignedResult`, `FormatResult`, `parse_u64`, `parse_i64`, `parse_u64_hex`, `parse_u64_radix`, `format_u64`, `format_i64`, `format_u64_hex`, `format_u64_hex_padded`.
+- **`operations/unicode.omg`**: `fold_unicode_scalar`, `utf8_equal_ignore_case_basic`, `next_grapheme_boundary`, `prev_grapheme_boundary`, `CanonicalDecomposition`, `CanonicalComposition`, `decompose_latin1_scalar`, `compose_latin1_pair`.
 
-### Layer 3
-- **`builder.omg`**: `Utf8Builder`, `builder_new`, `builder_clear`, `builder_written`, `builder_as_utf8`, `builder_is_valid_utf8`, `push_utf8`, `push_checked_utf8`, `push_scalar`, `push_u64`, `push_i64`, `push_hex`, `push_hex_padded`.
+### `buffers/`
+- **`buffers/writer.omg`**: `BufferCursor`, `cursor_new`, `cursor_written`, `write_byte`, `write_bytes`, `write_u64`, `write_i64`, `write_hex`, `write_hex_padded`.
+- **`buffers/builder.omg`**: `Utf8Builder`, `builder_new`, `builder_clear`, `builder_written`, `builder_as_utf8`, `builder_is_valid_utf8`, `push_utf8`, `push_checked_utf8`, `push_scalar`, `push_u64`, `push_i64`, `push_hex`, `push_hex_padded`.
 
 ## Usage Example
 
 ```omega
-use {strings}/encoding/domains.omg as domains;
-use {strings}/encoding/japanese.omg as japanese;
-use {strings}/builder.omg as utf8_builder;
+use {strings}/buffers/builder.omg as utf8_builder;
+use {strings}/encodings/domains.omg as domains;
+use {strings}/encodings/shift_jis.omg as shift_jis;
 
 machine format_banner(
     shift_jis_title: @[u8],
@@ -59,7 +88,7 @@ machine format_banner(
     reaches none
 {
     mutable decoded: [u8; 64];
-    let result: |domains|::TranscodeResult = |japanese|::shift_jis_to_utf8(
+    let result: |domains|::TranscodeResult = |shift_jis|::shift_jis_to_utf8(
         shift_jis_title,
         |domains|::TranscodeMode::Lossy,
         @mutable decoded[..]

@@ -1,7 +1,7 @@
 // Layer 2: UTF-16LE and UTF-16BE validation and bidirectional UTF-8 transcoding
 // with full surrogate-pair handling in Strict and Lossy modes.
-use encoding/domains.omg as encoding_domains;
-use utf8.omg as utf8_codec;
+use encodings/domains.omg as encoding_domains;
+use encodings/utf8.omg as utf8_codec;
 
 machine read_code_unit(
     input_bytes: @[u8],

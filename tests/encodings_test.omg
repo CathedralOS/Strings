@@ -1,11 +1,16 @@
-// Comprehensive tests for Layer 2 encodings: domains/BOM, UTF-16, UTF-32,
-// Latin-1, Windows-1252, CP437, Shift-JIS, and EUC-JP.
+// Comprehensive tests for encodings/: ascii, utf8, domains/BOM, utf16, utf32,
+// latin1, windows1252, cp437, shift_jis, and euc_jp.
 use {omega}/language/core/collections/slice.omg as slice_ops;
-use encoding/domains.omg;
-use encoding/japanese.omg;
-use encoding/single_byte.omg;
-use encoding/utf16.omg;
-use encoding/utf32.omg;
+use encodings/ascii.omg as ascii_ops;
+use encodings/cp437.omg;
+use encodings/domains.omg;
+use encodings/euc_jp.omg;
+use encodings/latin1.omg;
+use encodings/shift_jis.omg;
+use encodings/utf16.omg;
+use encodings/utf32.omg;
+use encodings/utf8.omg as utf8_ops;
+use encodings/windows1252.omg;
 
 public trait EncodingTests {
     machine run()
@@ -29,6 +34,173 @@ machine require_true(
     {
         crash Trap;
     }
+}
+
+public machine test_ascii_operations()
+    satisfies EncodingTests::run
+    crashes? Trap
+{
+    // Digits, hex digits, alpha, alphanumeric, whitespace
+    require_true(|ascii_ops|::is_ascii_digit(48u8));
+    require_true(|ascii_ops|::is_ascii_digit(57u8));
+    require_true(!|ascii_ops|::is_ascii_digit(47u8));
+    require_true(!|ascii_ops|::is_ascii_digit(58u8));
+
+    require_true(|ascii_ops|::is_ascii_hex_digit(48u8));
+    require_true(|ascii_ops|::is_ascii_hex_digit(65u8));
+    require_true(|ascii_ops|::is_ascii_hex_digit(70u8));
+    require_true(|ascii_ops|::is_ascii_hex_digit(97u8));
+    require_true(|ascii_ops|::is_ascii_hex_digit(102u8));
+    require_true(!|ascii_ops|::is_ascii_hex_digit(71u8));
+    require_true(!|ascii_ops|::is_ascii_hex_digit(103u8));
+
+    require_true(|ascii_ops|::is_ascii_alpha(65u8));
+    require_true(|ascii_ops|::is_ascii_alpha(90u8));
+    require_true(|ascii_ops|::is_ascii_alpha(97u8));
+    require_true(|ascii_ops|::is_ascii_alpha(122u8));
+    require_true(!|ascii_ops|::is_ascii_alpha(64u8));
+    require_true(!|ascii_ops|::is_ascii_alpha(91u8));
+    require_true(!|ascii_ops|::is_ascii_alpha(123u8));
+
+    require_true(|ascii_ops|::is_ascii_alphanumeric(53u8));
+    require_true(|ascii_ops|::is_ascii_alphanumeric(90u8));
+    require_true(!|ascii_ops|::is_ascii_alphanumeric(95u8));
+
+    require_true(|ascii_ops|::is_ascii_whitespace(32u8));
+    require_true(|ascii_ops|::is_ascii_whitespace(9u8));
+    require_true(|ascii_ops|::is_ascii_whitespace(10u8));
+    require_true(|ascii_ops|::is_ascii_whitespace(11u8));
+    require_true(|ascii_ops|::is_ascii_whitespace(12u8));
+    require_true(|ascii_ops|::is_ascii_whitespace(13u8));
+    require_true(!|ascii_ops|::is_ascii_whitespace(0u8));
+    require_true(!|ascii_ops|::is_ascii_whitespace(65u8));
+
+    // Case conversion
+    require_true(|ascii_ops|::to_ascii_lower(65u8) == 97u8);
+    require_true(|ascii_ops|::to_ascii_lower(90u8) == 122u8);
+    require_true(|ascii_ops|::to_ascii_lower(97u8) == 97u8);
+    require_true(|ascii_ops|::to_ascii_lower(48u8) == 48u8);
+    require_true(|ascii_ops|::to_ascii_upper(97u8) == 65u8);
+    require_true(|ascii_ops|::to_ascii_upper(122u8) == 90u8);
+    require_true(|ascii_ops|::to_ascii_upper(65u8) == 65u8);
+    require_true(|ascii_ops|::to_ascii_upper(33u8) == 33u8);
+
+    // Case-insensitive comparison
+    let left_mixed: [u8; 10] = "Cathedral!";
+    let right_mixed: [u8; 10] = "cAtHeDrAl!";
+    let wrong_text: [u8; 10] = "CathedraX!";
+    let shorter_text: [u8; 9] = "Cathedral";
+    require_true(|ascii_ops|::ascii_equal_ignore_case(@left_mixed[..], @right_mixed[..]));
+    require_true(!|ascii_ops|::ascii_equal_ignore_case(@left_mixed[..], @wrong_text[..]));
+    require_true(!|ascii_ops|::ascii_equal_ignore_case(@left_mixed[..], @shorter_text[..]));
+    require_true(|ascii_ops|::ascii_equal_ignore_case(@left_mixed[0u64..0u64], @right_mixed[0u64..0u64]));
+
+    // Lifetime-preserving trim
+    let padded: [u8; 13] = " \t\r\nhello \n\t ";
+    let expected_start: [u8; 9] = "hello \n\t ";
+    let expected_end: [u8; 9] = " \t\r\nhello";
+    let expected_both: [u8; 5] = "hello";
+    require_true(|slice_ops|::bytes_equal(|ascii_ops|::trim_ascii_start(@padded[..]), @expected_start[..]));
+    require_true(|slice_ops|::bytes_equal(|ascii_ops|::trim_ascii_end(@padded[..]), @expected_end[..]));
+    require_true(|slice_ops|::bytes_equal(|ascii_ops|::trim_ascii(@padded[..]), @expected_both[..]));
+
+    let only_spaces: [u8; 4] = " \t\r\n";
+    require_true(|ascii_ops|::trim_ascii(@only_spaces[..]).length == 0u64);
+    require_true(|ascii_ops|::trim_ascii(@only_spaces[0u64..0u64]).length == 0u64);
+}
+
+public machine test_utf8_codec_and_boundaries()
+    satisfies EncodingTests::run
+    crashes? Trap
+{
+    // Lead-byte lengths
+    require_true(|utf8_ops|::utf8_sequence_length(0x41u8) == 1u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0xC2u8) == 2u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0xE3u8) == 3u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0xF0u8) == 4u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0x80u8) == 0u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0xC0u8) == 0u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0xC1u8) == 0u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0xF5u8) == 0u64);
+
+    // Multi-width valid string: "A" (1) + U+00E9 (2) + U+20AC (3) + U+1F600 (4) = 10 bytes
+    let valid_text: [u8; 10] = [
+        0x41u8, 0xC3u8, 0xA9u8, 0xE2u8, 0x82u8, 0xACu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8
+    ];
+    require_true(|utf8_ops|::validate_utf8(@valid_text[..]));
+    require_true(|utf8_ops|::count_utf8_scalars(@valid_text[..]) == 4u64);
+    require_true(|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 0u64));
+    require_true(|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 1u64));
+    require_true(!|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 2u64));
+    require_true(|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 3u64));
+    require_true(!|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 5u64));
+    require_true(|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 6u64));
+    require_true(!|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 9u64));
+    require_true(|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 10u64));
+    require_true(!|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 11u64));
+
+    require_true(|utf8_ops|::floor_utf8_boundary(@valid_text[..], 9u64) == 6u64);
+    require_true(|utf8_ops|::floor_utf8_boundary(@valid_text[..], 5u64) == 3u64);
+    require_true(|utf8_ops|::floor_utf8_boundary(@valid_text[..], 99u64) == 10u64);
+    require_true(|utf8_ops|::prev_utf8_boundary(@valid_text[..], 10u64) == 6u64);
+    require_true(|utf8_ops|::prev_utf8_boundary(@valid_text[..], 6u64) == 3u64);
+    require_true(|utf8_ops|::prev_utf8_boundary(@valid_text[..], 3u64) == 1u64);
+    require_true(|utf8_ops|::prev_utf8_boundary(@valid_text[..], 1u64) == 0u64);
+    require_true(|utf8_ops|::prev_utf8_boundary(@valid_text[..], 0u64) == 0u64);
+
+    // Decode all four widths
+    require_true(
+        match |utf8_ops|::decode_utf8_scalar(@valid_text[..], 0u64) {
+            |utf8_ops|::DecodeScalarResult::Ok { scalar_value, byte_length } -> scalar_value == 0x41u32 && byte_length == 1u64,
+            _ -> false
+        }
+    );
+    require_true(
+        match |utf8_ops|::decode_utf8_scalar(@valid_text[..], 1u64) {
+            |utf8_ops|::DecodeScalarResult::Ok { scalar_value, byte_length } -> scalar_value == 0xE9u32 && byte_length == 2u64,
+            _ -> false
+        }
+    );
+    require_true(
+        match |utf8_ops|::decode_utf8_scalar(@valid_text[..], 3u64) {
+            |utf8_ops|::DecodeScalarResult::Ok { scalar_value, byte_length } -> scalar_value == 0x20ACu32 && byte_length == 3u64,
+            _ -> false
+        }
+    );
+    require_true(
+        match |utf8_ops|::decode_utf8_scalar(@valid_text[..], 6u64) {
+            |utf8_ops|::DecodeScalarResult::Ok { scalar_value, byte_length } -> scalar_value == 0x1F600u32 && byte_length == 4u64,
+            _ -> false
+        }
+    );
+    require_true(|utf8_ops|::decode_utf8_scalar(@valid_text[..], 10u64) in |utf8_ops|::DecodeScalarResult::EndOfInput);
+
+    // Reject overlong, surrogate, >0x10FFFF, and truncated sequences
+    let overlong_2: [u8; 2] = [0xC0u8, 0xAFu8];
+    let overlong_3: [u8; 3] = [0xE0u8, 0x80u8, 0xAFu8];
+    let overlong_4: [u8; 4] = [0xF0u8, 0x80u8, 0x80u8, 0xAFu8];
+    let surrogate_ed: [u8; 3] = [0xEDu8, 0xA0u8, 0x80u8];
+    let above_max: [u8; 4] = [0xF4u8, 0x90u8, 0x80u8, 0x80u8];
+    let truncated_3: [u8; 2] = [0xE2u8, 0x82u8];
+
+    require_true(!|utf8_ops|::validate_utf8(@overlong_2[..]));
+    require_true(!|utf8_ops|::validate_utf8(@overlong_3[..]));
+    require_true(!|utf8_ops|::validate_utf8(@overlong_4[..]));
+    require_true(!|utf8_ops|::validate_utf8(@surrogate_ed[..]));
+    require_true(!|utf8_ops|::validate_utf8(@above_max[..]));
+    require_true(!|utf8_ops|::validate_utf8(@truncated_3[..]));
+
+    // Encode round-trip + invalid scalar + BufferTooSmall
+    mutable encoded: [u8; 4];
+    require_true(
+        match |utf8_ops|::encode_utf8_scalar(0x1F600u32, @mutable encoded[..]) {
+            |utf8_ops|::EncodeScalarResult::Ok { length } -> length == 4u64 && |slice_ops|::bytes_equal(@encoded[..], @valid_text[6u64..10u64]),
+            _ -> false
+        }
+    );
+    require_true(|utf8_ops|::encode_utf8_scalar(0xD800u32, @mutable encoded[..]) in |utf8_ops|::EncodeScalarResult::InvalidScalar);
+    require_true(|utf8_ops|::encode_utf8_scalar(0x110000u32, @mutable encoded[..]) in |utf8_ops|::EncodeScalarResult::InvalidScalar);
+    require_true(|utf8_ops|::encode_utf8_scalar(0x1F600u32, @mutable encoded[0u64..3u64]) in |utf8_ops|::EncodeScalarResult::BufferTooSmall);
 }
 
 public machine test_domains_and_bom()
@@ -274,16 +446,16 @@ public machine test_single_byte_encodings()
     // Latin-1: "caf" + 0xE9 ('é') + 0xFF ('ÿ')
     let latin1_sample: [u8; 5] = [0x63u8, 0x61u8, 0x66u8, 0xE9u8, 0xFFu8];
     let latin1_utf8: [u8; 7] = [0x63u8, 0x61u8, 0x66u8, 0xC3u8, 0xA9u8, 0xC3u8, 0xBFu8];
-    require_true(|single_byte|::validate_latin1(@latin1_sample[..]));
+    require_true(|latin1|::validate_latin1(@latin1_sample[..]));
     require_true(
-        match |single_byte|::latin1_to_utf8(@latin1_sample[..], @mutable output[..]) {
+        match |latin1|::latin1_to_utf8(@latin1_sample[..], @mutable output[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 7u64 && !had_replacements && |slice_ops|::bytes_equal(@output[0u64..7u64], @latin1_utf8[..]),
             _ -> false
         }
     );
     require_true(
-        match |single_byte|::utf8_to_latin1(@latin1_utf8[..], |domains|::TranscodeMode::Strict, @mutable roundtrip[..]) {
+        match |latin1|::utf8_to_latin1(@latin1_utf8[..], |domains|::TranscodeMode::Strict, @mutable roundtrip[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 5u64 && !had_replacements && |slice_ops|::bytes_equal(@roundtrip[0u64..5u64], @latin1_sample[..]),
             _ -> false
@@ -291,9 +463,9 @@ public machine test_single_byte_encodings()
     );
     // Euro sign is unmappable in Latin-1
     let euro_utf8: [u8; 3] = [0xE2u8, 0x82u8, 0xACu8];
-    require_true(|single_byte|::utf8_to_latin1(@euro_utf8[..], |domains|::TranscodeMode::Strict, @mutable roundtrip[..]) in |domains|::TranscodeResult::InvalidInput);
+    require_true(|latin1|::utf8_to_latin1(@euro_utf8[..], |domains|::TranscodeMode::Strict, @mutable roundtrip[..]) in |domains|::TranscodeResult::InvalidInput);
     require_true(
-        match |single_byte|::utf8_to_latin1(@euro_utf8[..], |domains|::TranscodeMode::Lossy, @mutable roundtrip[..]) {
+        match |latin1|::utf8_to_latin1(@euro_utf8[..], |domains|::TranscodeMode::Lossy, @mutable roundtrip[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } -> written_length == 1u64 && had_replacements && roundtrip[0u64] == 63u8,
             _ -> false
         }
@@ -302,12 +474,12 @@ public machine test_single_byte_encodings()
     // Windows-1252: Euro (0x80), smart quotes (0x93, 0x94), TM (0x99), em-dash (0x97)
     let cp1252_sample: [u8; 5] = [0x80u8, 0x93u8, 0x94u8, 0x97u8, 0x99u8];
     let cp1252_invalid: [u8; 2] = [0x80u8, 0x81u8];
-    require_true(|single_byte|::validate_windows1252(@cp1252_sample[..]));
-    require_true(!|single_byte|::validate_windows1252(@cp1252_invalid[..]));
-    require_true(|single_byte|::admit_windows1252(@cp1252_sample[..]) in |domains|::AdmittedWindows1252::Valid);
-    require_true(|single_byte|::admit_windows1252(@cp1252_invalid[..]) in |domains|::AdmittedWindows1252::Invalid);
+    require_true(|windows1252|::validate_windows1252(@cp1252_sample[..]));
+    require_true(!|windows1252|::validate_windows1252(@cp1252_invalid[..]));
+    require_true(|windows1252|::admit_windows1252(@cp1252_sample[..]) in |domains|::AdmittedWindows1252::Valid);
+    require_true(|windows1252|::admit_windows1252(@cp1252_invalid[..]) in |domains|::AdmittedWindows1252::Invalid);
 
-    let cp1252_decoded: |domains|::TranscodeResult = |single_byte|::windows1252_to_utf8(
+    let cp1252_decoded: |domains|::TranscodeResult = |windows1252|::windows1252_to_utf8(
         @cp1252_sample[..],
         |domains|::TranscodeMode::Strict,
         @mutable output[..]
@@ -322,15 +494,15 @@ public machine test_single_byte_encodings()
     };
     require_true(cp1252_utf8_len == 15u64);
     require_true(
-        match |single_byte|::utf8_to_windows1252(@output[0u64..15u64], |domains|::TranscodeMode::Strict, @mutable roundtrip[..]) {
+        match |windows1252|::utf8_to_windows1252(@output[0u64..15u64], |domains|::TranscodeMode::Strict, @mutable roundtrip[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 5u64 && !had_replacements && |slice_ops|::bytes_equal(@roundtrip[0u64..5u64], @cp1252_sample[..]),
             _ -> false
         }
     );
-    require_true(|single_byte|::windows1252_to_utf8(@cp1252_invalid[..], |domains|::TranscodeMode::Strict, @mutable output[..]) in |domains|::TranscodeResult::InvalidInput);
+    require_true(|windows1252|::windows1252_to_utf8(@cp1252_invalid[..], |domains|::TranscodeMode::Strict, @mutable output[..]) in |domains|::TranscodeResult::InvalidInput);
     require_true(
-        match |single_byte|::windows1252_to_utf8(@cp1252_invalid[..], |domains|::TranscodeMode::Lossy, @mutable output[..]) {
+        match |windows1252|::windows1252_to_utf8(@cp1252_invalid[..], |domains|::TranscodeMode::Lossy, @mutable output[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } -> written_length == 6u64 && had_replacements,
             _ -> false
         }
@@ -338,8 +510,8 @@ public machine test_single_byte_encodings()
 
     // CP437: Ç (0x80), box drawing │ (0xB3), ─ (0xC4), █ (0xDB), π (0xE3), ∞ (0xEC), NBSP (0xFF)
     let cp437_sample: [u8; 7] = [0x80u8, 0xB3u8, 0xC4u8, 0xDBu8, 0xE3u8, 0xECu8, 0xFFu8];
-    require_true(|single_byte|::validate_cp437(@cp437_sample[..]));
-    let cp437_decoded: |domains|::TranscodeResult = |single_byte|::cp437_to_utf8(@cp437_sample[..], @mutable output[..]);
+    require_true(|cp437|::validate_cp437(@cp437_sample[..]));
+    let cp437_decoded: |domains|::TranscodeResult = |cp437|::cp437_to_utf8(@cp437_sample[..], @mutable output[..]);
     let cp437_utf8_len: u64 = match cp437_decoded {
         |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
             match !had_replacements {
@@ -351,13 +523,13 @@ public machine test_single_byte_encodings()
     // 2 (Ç) + 3 (│) + 3 (─) + 3 (█) + 2 (π) + 3 (∞) + 2 (NBSP) = 18 bytes
     require_true(cp437_utf8_len == 18u64);
     require_true(
-        match |single_byte|::utf8_to_cp437(@output[0u64..18u64], |domains|::TranscodeMode::Strict, @mutable roundtrip[..]) {
+        match |cp437|::utf8_to_cp437(@output[0u64..18u64], |domains|::TranscodeMode::Strict, @mutable roundtrip[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 7u64 && !had_replacements && |slice_ops|::bytes_equal(@roundtrip[0u64..7u64], @cp437_sample[..]),
             _ -> false
         }
     );
-    require_true(|single_byte|::cp437_to_utf8(@cp437_sample[..], @mutable output[0u64..5u64]) in |domains|::TranscodeResult::BufferTooSmall);
+    require_true(|cp437|::cp437_to_utf8(@cp437_sample[..], @mutable output[0u64..5u64]) in |domains|::TranscodeResult::BufferTooSmall);
 }
 
 public machine test_shift_jis_and_euc_jp()
@@ -378,34 +550,34 @@ public machine test_shift_jis_and_euc_jp()
         0xA5u8, 0xBCu8, 0xA5u8, 0xEBu8, 0xA5u8, 0xC0u8, 0xA4u8, 0xCEu8, 0xC5u8, 0xC1u8, 0xC0u8, 0xE2u8
     ];
 
-    require_true(|japanese|::validate_shift_jis(@zelda_sjis[..]));
-    require_true(|japanese|::validate_euc_jp(@zelda_eucjp[..]));
-    require_true(|japanese|::admit_shift_jis(@zelda_sjis[..]) in |domains|::AdmittedShiftJis::Valid);
-    require_true(|japanese|::admit_euc_jp(@zelda_eucjp[..]) in |domains|::AdmittedEucJp::Valid);
+    require_true(|shift_jis|::validate_shift_jis(@zelda_sjis[..]));
+    require_true(|euc_jp|::validate_euc_jp(@zelda_eucjp[..]));
+    require_true(|shift_jis|::admit_shift_jis(@zelda_sjis[..]) in |domains|::AdmittedShiftJis::Valid);
+    require_true(|euc_jp|::admit_euc_jp(@zelda_eucjp[..]) in |domains|::AdmittedEucJp::Valid);
 
     require_true(
-        match |japanese|::shift_jis_to_utf8(@zelda_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
+        match |shift_jis|::shift_jis_to_utf8(@zelda_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 18u64 && !had_replacements && |slice_ops|::bytes_equal(@utf8_out[0u64..18u64], @zelda_utf8[..]),
             _ -> false
         }
     );
     require_true(
-        match |japanese|::utf8_to_shift_jis(@zelda_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) {
+        match |shift_jis|::utf8_to_shift_jis(@zelda_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 12u64 && !had_replacements && |slice_ops|::bytes_equal(@encoded_out[0u64..12u64], @zelda_sjis[..]),
             _ -> false
         }
     );
     require_true(
-        match |japanese|::euc_jp_to_utf8(@zelda_eucjp[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
+        match |euc_jp|::euc_jp_to_utf8(@zelda_eucjp[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 18u64 && !had_replacements && |slice_ops|::bytes_equal(@utf8_out[0u64..18u64], @zelda_utf8[..]),
             _ -> false
         }
     );
     require_true(
-        match |japanese|::utf8_to_euc_jp(@zelda_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) {
+        match |euc_jp|::utf8_to_euc_jp(@zelda_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 12u64 && !had_replacements && |slice_ops|::bytes_equal(@encoded_out[0u64..12u64], @zelda_eucjp[..]),
             _ -> false
@@ -423,28 +595,28 @@ public machine test_shift_jis_and_euc_jp()
     ];
 
     require_true(
-        match |japanese|::shift_jis_to_utf8(@mario_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
+        match |shift_jis|::shift_jis_to_utf8(@mario_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 20u64 && !had_replacements && |slice_ops|::bytes_equal(@utf8_out[0u64..20u64], @mario_utf8[..]),
             _ -> false
         }
     );
     require_true(
-        match |japanese|::utf8_to_shift_jis(@mario_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) {
+        match |shift_jis|::utf8_to_shift_jis(@mario_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 8u64 && !had_replacements && |slice_ops|::bytes_equal(@encoded_out[0u64..8u64], @mario_sjis[..]),
             _ -> false
         }
     );
     require_true(
-        match |japanese|::euc_jp_to_utf8(@mario_eucjp[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
+        match |euc_jp|::euc_jp_to_utf8(@mario_eucjp[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 20u64 && !had_replacements && |slice_ops|::bytes_equal(@utf8_out[0u64..20u64], @mario_utf8[..]),
             _ -> false
         }
     );
     require_true(
-        match |japanese|::utf8_to_euc_jp(@mario_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) {
+        match |euc_jp|::utf8_to_euc_jp(@mario_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 14u64 && !had_replacements && |slice_ops|::bytes_equal(@encoded_out[0u64..14u64], @mario_eucjp[..]),
             _ -> false
@@ -460,7 +632,7 @@ public machine test_shift_jis_and_euc_jp()
         0x82u8, 0x60u8, 0x82u8, 0x61u8, 0x82u8, 0x62u8, 0x82u8, 0x50u8, 0x82u8, 0x51u8, 0x82u8, 0x52u8, 0x81u8, 0x49u8
     ];
     require_true(
-        match |japanese|::shift_jis_to_utf8(@fullwidth_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
+        match |shift_jis|::shift_jis_to_utf8(@fullwidth_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 21u64 && !had_replacements && |slice_ops|::bytes_equal(@utf8_out[0u64..21u64], @fullwidth_utf8[..]),
             _ -> false
@@ -473,31 +645,31 @@ public machine test_shift_jis_and_euc_jp()
     ];
     let level2_sjis: [u8; 6] = [0xEAu8, 0x9Fu8, 0xEAu8, 0xA0u8, 0xEAu8, 0xA4u8];
     let level2_eucjp: [u8; 6] = [0xF4u8, 0xA1u8, 0xF4u8, 0xA2u8, 0xF4u8, 0xA6u8];
-    require_true(|japanese|::validate_shift_jis(@level2_sjis[..]));
-    require_true(|japanese|::validate_euc_jp(@level2_eucjp[..]));
+    require_true(|shift_jis|::validate_shift_jis(@level2_sjis[..]));
+    require_true(|euc_jp|::validate_euc_jp(@level2_eucjp[..]));
     require_true(
-        match |japanese|::shift_jis_to_utf8(@level2_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
+        match |shift_jis|::shift_jis_to_utf8(@level2_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 9u64 && !had_replacements && |slice_ops|::bytes_equal(@utf8_out[0u64..9u64], @level2_utf8[..]),
             _ -> false
         }
     );
     require_true(
-        match |japanese|::utf8_to_shift_jis(@level2_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) {
+        match |shift_jis|::utf8_to_shift_jis(@level2_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 6u64 && !had_replacements && |slice_ops|::bytes_equal(@encoded_out[0u64..6u64], @level2_sjis[..]),
             _ -> false
         }
     );
     require_true(
-        match |japanese|::euc_jp_to_utf8(@level2_eucjp[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
+        match |euc_jp|::euc_jp_to_utf8(@level2_eucjp[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 9u64 && !had_replacements && |slice_ops|::bytes_equal(@utf8_out[0u64..9u64], @level2_utf8[..]),
             _ -> false
         }
     );
     require_true(
-        match |japanese|::utf8_to_euc_jp(@level2_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) {
+        match |euc_jp|::utf8_to_euc_jp(@level2_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } ->
                 written_length == 6u64 && !had_replacements && |slice_ops|::bytes_equal(@encoded_out[0u64..6u64], @level2_eucjp[..]),
             _ -> false
@@ -507,32 +679,32 @@ public machine test_shift_jis_and_euc_jp()
     // Invalid Shift-JIS and EUC-JP bytes in Strict and Lossy modes + BufferTooSmall
     let bad_sjis: [u8; 2] = [0x80u8, 0x41u8];
     let bad_eucjp: [u8; 2] = [0x8Eu8, 0x41u8];
-    require_true(!|japanese|::validate_shift_jis(@bad_sjis[..]));
-    require_true(!|japanese|::validate_euc_jp(@bad_eucjp[..]));
-    require_true(|japanese|::shift_jis_to_utf8(@bad_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) in |domains|::TranscodeResult::InvalidInput);
+    require_true(!|shift_jis|::validate_shift_jis(@bad_sjis[..]));
+    require_true(!|euc_jp|::validate_euc_jp(@bad_eucjp[..]));
+    require_true(|shift_jis|::shift_jis_to_utf8(@bad_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) in |domains|::TranscodeResult::InvalidInput);
     require_true(
-        match |japanese|::shift_jis_to_utf8(@bad_sjis[..], |domains|::TranscodeMode::Lossy, @mutable utf8_out[..]) {
+        match |shift_jis|::shift_jis_to_utf8(@bad_sjis[..], |domains|::TranscodeMode::Lossy, @mutable utf8_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } -> written_length == 4u64 && had_replacements && utf8_out[3u64] == 0x41u8,
             _ -> false
         }
     );
-    require_true(|japanese|::euc_jp_to_utf8(@bad_eucjp[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) in |domains|::TranscodeResult::InvalidInput);
+    require_true(|euc_jp|::euc_jp_to_utf8(@bad_eucjp[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[..]) in |domains|::TranscodeResult::InvalidInput);
     require_true(
-        match |japanese|::euc_jp_to_utf8(@bad_eucjp[..], |domains|::TranscodeMode::Lossy, @mutable utf8_out[..]) {
+        match |euc_jp|::euc_jp_to_utf8(@bad_eucjp[..], |domains|::TranscodeMode::Lossy, @mutable utf8_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } -> written_length == 4u64 && had_replacements && utf8_out[3u64] == 0x41u8,
             _ -> false
         }
     );
     // Unmappable emoji in Shift-JIS / EUC-JP
     let emoji_utf8: [u8; 4] = [0xF0u8, 0x9Fu8, 0x98u8, 0x80u8];
-    require_true(|japanese|::utf8_to_shift_jis(@emoji_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) in |domains|::TranscodeResult::InvalidInput);
+    require_true(|shift_jis|::utf8_to_shift_jis(@emoji_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) in |domains|::TranscodeResult::InvalidInput);
     require_true(
-        match |japanese|::utf8_to_shift_jis(@emoji_utf8[..], |domains|::TranscodeMode::Lossy, @mutable encoded_out[..]) {
+        match |shift_jis|::utf8_to_shift_jis(@emoji_utf8[..], |domains|::TranscodeMode::Lossy, @mutable encoded_out[..]) {
             |domains|::TranscodeResult::Ok { written_length, had_replacements } -> written_length == 1u64 && had_replacements && encoded_out[0u64] == 63u8,
             _ -> false
         }
     );
-    require_true(|japanese|::utf8_to_euc_jp(@emoji_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) in |domains|::TranscodeResult::InvalidInput);
-    require_true(|japanese|::shift_jis_to_utf8(@zelda_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[0u64..5u64]) in |domains|::TranscodeResult::BufferTooSmall);
-    require_true(|japanese|::utf8_to_euc_jp(@zelda_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[0u64..5u64]) in |domains|::TranscodeResult::BufferTooSmall);
+    require_true(|euc_jp|::utf8_to_euc_jp(@emoji_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[..]) in |domains|::TranscodeResult::InvalidInput);
+    require_true(|shift_jis|::shift_jis_to_utf8(@zelda_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[0u64..5u64]) in |domains|::TranscodeResult::BufferTooSmall);
+    require_true(|euc_jp|::utf8_to_euc_jp(@zelda_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[0u64..5u64]) in |domains|::TranscodeResult::BufferTooSmall);
 }

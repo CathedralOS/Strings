@@ -1,6 +1,6 @@
 // Layer 1: Zero-allocation caller-buffered writer cursor with sticky overflow tracking.
 use {omega}/language/core/collections/slice.omg as slice_ops;
-use integer.omg as integer_format;
+use operations/integer.omg as integer_format;
 
 public data BufferCursor [copy] {
     length: u64;

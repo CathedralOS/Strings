@@ -1,6 +1,6 @@
 // Layer 2: Unicode scalar case folding, UAX #29 grapheme cluster boundary stepping,
 // and Latin-1 Supplement canonical decomposition/composition foundation.
-use utf8.omg as utf8_codec;
+use encodings/utf8.omg as utf8_codec;
 
 // ---------------------------------------------------------------------------
 // Case folding (ASCII + Latin-1 Supplement + Latin Extended-A + Greek + Cyrillic)

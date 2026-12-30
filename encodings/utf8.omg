@@ -1,6 +1,6 @@
 // Layer 1: Zero-allocation UTF-8 boundary inspection, strict scalar decoding,
 // and caller-buffered scalar encoding.
-use integer.omg as integer_format;
+use operations/integer.omg as integer_format;
 
 public const UNICODE_REPLACEMENT_SCALAR: u32 = 0xFFFDu32;
 public const UNICODE_MAXIMUM_SCALAR: u32 = 0x10FFFFu32;

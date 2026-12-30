@@ -1,0 +1,108 @@
+// Comprehensive tests for buffers/: writer cursor and caller-backed Utf8Builder.
+use {omega}/language/core/collections/slice.omg as slice_ops;
+use buffers/builder.omg as utf8_builder;
+use buffers/writer.omg as writer_ops;
+use encodings/domains.omg;
+
+public trait BufferTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine require_true(
+    condition: bool8
+)
+    crashes? Trap
+    ensures condition
+{
+    transition condition {
+        true -> {},
+        false -> crash_trap()
+    }
+
+    machine crash_trap()
+        crashes? Trap
+        ensures false
+    {
+        crash Trap;
+    }
+}
+
+public machine test_writer_cursor()
+    satisfies BufferTests::run
+    crashes? Trap
+{
+    mutable output: [u8; 32];
+    mutable cursor: |writer_ops|::BufferCursor = |writer_ops|::cursor_new();
+
+    let prefix: [u8; 3] = "id=";
+    let sep: [u8; 5] = ",val=";
+    let hex_tag: [u8; 4] = ",0x=";
+    let expected: [u8; 25] = "id=42,val=-7,0x=00ff:DEAD";
+
+    require_true(|writer_ops|::write_bytes(@mutable output[..], @mutable cursor, @prefix[..]));
+    require_true(|writer_ops|::write_u64(@mutable output[..], @mutable cursor, 42u64));
+    require_true(|writer_ops|::write_bytes(@mutable output[..], @mutable cursor, @sep[..]));
+    require_true(|writer_ops|::write_i64(@mutable output[..], @mutable cursor, -7i64));
+    require_true(|writer_ops|::write_bytes(@mutable output[..], @mutable cursor, @hex_tag[..]));
+    require_true(|writer_ops|::write_hex_padded(@mutable output[..], @mutable cursor, 255u64, 4u64, false));
+    require_true(|writer_ops|::write_byte(@mutable output[..], @mutable cursor, 58u8));
+    require_true(|writer_ops|::write_hex(@mutable output[..], @mutable cursor, 0xDEADu64, true));
+    require_true(!cursor.overflowed && cursor.length == 25u64);
+    require_true(|slice_ops|::bytes_equal(|writer_ops|::cursor_written(@output[..], cursor), @expected[..]));
+
+    // Overflow must set sticky overflowed flag without corrupting prior bytes
+    let too_long: [u8; 10] = "0123456789";
+    require_true(!|writer_ops|::write_bytes(@mutable output[..], @mutable cursor, @too_long[..]));
+    require_true(cursor.overflowed && cursor.length == 25u64);
+    // Subsequent small write must stay sticky-false
+    require_true(!|writer_ops|::write_byte(@mutable output[..], @mutable cursor, 33u8));
+    require_true(cursor.length == 25u64);
+    require_true(|slice_ops|::bytes_equal(|writer_ops|::cursor_written(@output[..], cursor), @expected[..]));
+}
+
+public machine test_utf8_builder()
+    satisfies BufferTests::run
+    crashes? Trap
+{
+    mutable backing: [u8; 32];
+    mutable builder: |utf8_builder|::Utf8Builder = |utf8_builder|::builder_new();
+
+    let hello_utf8: @[u8] in |domains|::Utf8 = "hello " as + |domains|::Utf8;
+    require_true(|utf8_builder|::push_utf8(@mutable backing[..], @mutable builder, hello_utf8));
+    require_true(|utf8_builder|::push_scalar(@mutable backing[..], @mutable builder, 0x20ACu32));
+    require_true(|utf8_builder|::push_u64(@mutable backing[..], @mutable builder, 99u64));
+    require_true(|utf8_builder|::push_scalar(@mutable backing[..], @mutable builder, 0x2Fu32));
+    require_true(|utf8_builder|::push_i64(@mutable backing[..], @mutable builder, -5i64));
+    require_true(|utf8_builder|::push_scalar(@mutable backing[..], @mutable builder, 0x3Au32));
+    require_true(|utf8_builder|::push_hex_padded(@mutable backing[..], @mutable builder, 0xAu64, 4u64, true));
+    require_true(!builder.overflowed && builder.length == 19u64);
+    require_true(|utf8_builder|::builder_is_valid_utf8(@backing[..], builder));
+
+    // "hello " (6) + "€" (3) + "99/-5:000A" (10) = 19 bytes
+    let expected: [u8; 19] = [
+        0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x20u8, 0xE2u8, 0x82u8, 0xACu8, 0x39u8, 0x39u8, 0x2Fu8, 0x2Du8, 0x35u8, 0x3Au8, 0x30u8, 0x30u8, 0x30u8, 0x41u8
+    ];
+    require_true(|slice_ops|::bytes_equal(|utf8_builder|::builder_written(@backing[..], builder), @expected[..]));
+    require_true(|utf8_builder|::builder_as_utf8(@backing[..], builder) in |domains|::AdmittedUtf8::Valid);
+
+    // Invalid UTF-8 and surrogate scalar are rejected without setting overflowed or corrupting buffer
+    let bad_bytes: [u8; 2] = [0xFFu8, 0xFEu8];
+    require_true(!|utf8_builder|::push_checked_utf8(@mutable backing[..], @mutable builder, @bad_bytes[..]));
+    require_true(!|utf8_builder|::push_scalar(@mutable backing[..], @mutable builder, 0xD800u32));
+    require_true(!builder.overflowed && builder.length == 19u64);
+
+    // Overflow sets sticky overflowed flag without corrupting prior valid UTF-8
+    let too_long: [u8; 20] = "01234567890123456789";
+    require_true(!|utf8_builder|::push_checked_utf8(@mutable backing[..], @mutable builder, @too_long[..]));
+    require_true(builder.overflowed && builder.length == 19u64);
+    require_true(|utf8_builder|::builder_is_valid_utf8(@backing[..], builder));
+
+    // Clear resets builder cleanly
+    |utf8_builder|::builder_clear(@mutable builder);
+    require_true(!builder.overflowed && builder.length == 0u64);
+    require_true(|utf8_builder|::push_hex(@mutable backing[..], @mutable builder, 0x2Au64, false));
+    require_true(builder.length == 2u64);
+    let expected_hex: [u8; 2] = "2a";
+    require_true(|slice_ops|::bytes_equal(|utf8_builder|::builder_written(@backing[..], builder), @expected_hex[..]));
+}

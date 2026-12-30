@@ -1,0 +1,238 @@
+// ISO-8859-1 (Latin-1) validation and bidirectional UTF-8 transcoding (`reaches none`).
+use encodings/domains.omg as encoding_domains;
+use encodings/utf8.omg as utf8_codec;
+
+const REPLACEMENT_ASCII_BYTE: u8 = 63u8;
+
+public machine validate_latin1(
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    input_bytes.length >= 0u64
+}
+
+public machine latin1_to_utf8(
+    input_bytes: @[u8],
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    encode_loop(input_bytes, 0u64, output_buffer, 0u64)
+
+    machine encode_loop(
+        bytes: @[u8],
+        input_offset: u64,
+        destination: @mutable [u8],
+        written_length: u64
+    ) -> |encoding_domains|::TranscodeResult
+        requires input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - input_offset
+    {
+        transition input_offset == bytes.length {
+            true -> |encoding_domains|::TranscodeResult::Ok { written_length: written_length, had_replacements: false },
+            false -> encode_step(bytes, input_offset, destination, written_length)
+        }
+
+        machine encode_step(
+            bytes: @[u8],
+            input_offset: u64,
+            destination: @mutable [u8],
+            written_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let scalar_value: u32 = bytes[input_offset] as u32;
+            let total_capacity: u64 = destination.length;
+            let encoded: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(scalar_value, @mutable destination[written_length..total_capacity]);
+            transition encoded {
+                |utf8_codec|::EncodeScalarResult::Ok { length } ->
+                    continue_if_valid(bytes, input_offset + 1u64, destination, written_length, total_capacity, length),
+                |utf8_codec|::EncodeScalarResult::BufferTooSmall -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+                |utf8_codec|::EncodeScalarResult::InvalidScalar -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset }
+            }
+        }
+
+        machine continue_if_valid(
+            bytes: @[u8],
+            next_input_offset: u64,
+            destination: @mutable [u8],
+            written_length: u64,
+            total_capacity: u64,
+            added_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length <= destination.length
+            requires total_capacity == destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition added_length <= total_capacity - written_length {
+                true -> encode_loop(bytes, next_input_offset, destination, written_length + added_length),
+                false -> |encoding_domains|::TranscodeResult::BufferTooSmall
+            }
+        }
+    }
+}
+
+public machine utf8_to_latin1(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    convert_loop(input_bytes, 0u64, mode, output_buffer, 0u64, false)
+
+    machine write_byte_and_continue(
+        bytes: @[u8],
+        next_input_offset: u64,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8,
+        output_byte: u8
+    ) -> |encoding_domains|::TranscodeResult
+        requires next_input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - next_input_offset
+    {
+        transition written_length >= destination.length {
+            true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+            false -> commit_byte(bytes, next_input_offset, transcode_mode, destination, written_length, had_replacements, output_byte)
+        }
+
+        machine commit_byte(
+            bytes: @[u8],
+            next_input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            output_byte: u8
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length < destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            destination[written_length] = output_byte;
+            convert_loop(bytes, next_input_offset, transcode_mode, destination, written_length + 1u64, had_replacements)
+        }
+    }
+
+    machine convert_loop(
+        bytes: @[u8],
+        input_offset: u64,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> |encoding_domains|::TranscodeResult
+        requires input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - input_offset
+    {
+        transition input_offset == bytes.length {
+            true -> |encoding_domains|::TranscodeResult::Ok {
+                    written_length: written_length,
+                    had_replacements: had_replacements
+                },
+            false -> step_convert(bytes, input_offset, transcode_mode, destination, written_length, had_replacements)
+        }
+
+        machine step_convert(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let decoded: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(bytes, input_offset);
+            transition decoded {
+                |utf8_codec|::DecodeScalarResult::Ok { scalar_value, byte_length } ->
+                    handle_scalar(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, scalar_value, byte_length),
+                |utf8_codec|::DecodeScalarResult::EndOfInput ->
+                    |encoding_domains|::TranscodeResult::Ok {
+                        written_length: written_length,
+                        had_replacements: had_replacements
+                    },
+                |utf8_codec|::DecodeScalarResult::InvalidSequence { byte_length } ->
+                    handle_invalid(bytes, input_offset, transcode_mode, destination, written_length, byte_length)
+            }
+        }
+
+        machine handle_scalar(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            scalar_value: u32,
+            byte_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let step: u64 = match byte_length > 0u64 && byte_length <= bytes.length - input_offset {
+                true -> byte_length,
+                false -> 1u64
+            };
+            transition scalar_value <= 0xFFu32 {
+                true -> write_byte_and_continue(bytes, input_offset + step, transcode_mode, destination, written_length, had_replacements, scalar_value as u8),
+                false -> handle_unmappable(bytes, input_offset, step, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine handle_unmappable(
+            bytes: @[u8],
+            input_offset: u64,
+            step: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && step > 0u64 && step <= bytes.length - input_offset
+            requires written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition transcode_mode {
+                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                |encoding_domains|::TranscodeMode::Lossy ->
+                    write_byte_and_continue(bytes, input_offset + step, transcode_mode, destination, written_length, true, REPLACEMENT_ASCII_BYTE)
+            }
+        }
+
+        machine handle_invalid(
+            bytes: @[u8],
+            input_offset: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            byte_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let step: u64 = match byte_length > 0u64 && byte_length <= bytes.length - input_offset {
+                true -> byte_length,
+                false -> 1u64
+            };
+            transition transcode_mode {
+                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                |encoding_domains|::TranscodeMode::Lossy ->
+                    write_byte_and_continue(bytes, input_offset + step, transcode_mode, destination, written_length, true, REPLACEMENT_ASCII_BYTE)
+            }
+        }
+    }
+}

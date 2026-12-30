@@ -1330,3 +1330,49 @@ public const UNICODE_TO_JIS0208: [u32; 6879] = [
     0xFF4D0108u32, 0xFF4E0109u32, 0xFF4F010Au32, 0xFF50010Bu32, 0xFF51010Cu32, 0xFF52010Du32, 0xFF53010Eu32, 0xFF54010Fu32, 0xFF550110u32, 0xFF560111u32,
     0xFF570112u32, 0xFF580113u32, 0xFF590114u32, 0xFF5A0115u32, 0xFF5B002Fu32, 0xFF5C0022u32, 0xFF5D0030u32, 0xFFE30010u32, 0xFFE5004Eu32
 ];
+
+public machine lookup_jis0208_kuten_for_scalar(
+    scalar_value: u32
+) -> u32
+    reaches none
+{
+    transition scalar_value > 0xFFFFu32 {
+        true -> 0xFFFFu32,
+        false -> binary_search(scalar_value, 0u64, JIS0208_REVERSE_COUNT)
+    }
+
+    machine binary_search(
+        target_scalar: u32,
+        low_index: u64,
+        high_index: u64
+    ) -> u32
+        requires low_index <= high_index && high_index <= JIS0208_REVERSE_COUNT
+        reaches none
+        terminates by high_index - low_index
+    {
+        transition low_index >= high_index {
+            true -> 0xFFFFu32,
+            false -> probe_middle(target_scalar, low_index, high_index)
+        }
+
+        machine probe_middle(
+            target_scalar: u32,
+            low_index: u64,
+            high_index: u64
+        ) -> u32
+            requires low_index < high_index && high_index <= JIS0208_REVERSE_COUNT
+            reaches none
+            terminates by high_index - low_index
+        {
+            let half_span: u64 = (high_index - low_index) / 2u64;
+            let middle_index: u64 = low_index + half_span;
+            let packed_entry: u32 = UNICODE_TO_JIS0208[middle_index];
+            let entry_scalar: u32 = packed_entry >> 16u32;
+            transition {
+                entry_scalar == target_scalar -> packed_entry & 0xFFFFu32,
+                entry_scalar < target_scalar -> binary_search(target_scalar, middle_index + 1u64, high_index),
+                _ -> binary_search(target_scalar, low_index, middle_index)
+            }
+        }
+    }
+}

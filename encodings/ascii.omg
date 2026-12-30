@@ -1,4 +1,5 @@
-// Layer 1: Zero-allocation, zero-table ASCII byte classification, case folding,
+// ASCII character classification, case conversion, and trimming (`reaches none`).
+// Zero-allocation, zero-table ASCII byte classification, case folding,
 // and lifetime-preserving whitespace trimming.
 
 public machine is_ascii_digit(
