@@ -131,12 +131,44 @@ public machine windows1252_to_utf8(
 ) -> |encoding_domains|::TranscodeResult
     reaches none
 {
+    let profile: DecodeMode = match mode {
+        |encoding_domains|::TranscodeMode::Strict -> DecodeMode::Strict,
+        |encoding_domains|::TranscodeMode::Lossy -> DecodeMode::Lossy
+    };
+    decode(input_bytes, profile, output_buffer)
+}
+
+// WHATWG Encoding indexes all 256 bytes. The five unmapped code-page
+// slots are C1 controls on the web, including in a fatal TextDecoder.
+// https://encoding.spec.whatwg.org/#single-byte-decoder
+public machine web_windows1252_to_utf8(
+    input_bytes: @[u8],
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    decode(input_bytes, DecodeMode::Web, output_buffer)
+}
+
+data DecodeMode [copy] {
+    case Strict;
+    case Lossy;
+    case Web;
+}
+
+machine decode(
+    input_bytes: @[u8],
+    mode: DecodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
     decode_loop(input_bytes, 0u64, mode, output_buffer, 0u64, false)
 
     machine emit_scalar(
         bytes: @[u8],
         next_input_offset: u64,
-        transcode_mode: |encoding_domains|::TranscodeMode,
+        transcode_mode: DecodeMode,
         destination: @mutable [u8],
         written_length: u64,
         had_replacements: bool8,
@@ -158,7 +190,7 @@ public machine windows1252_to_utf8(
         machine continue_if_valid(
             bytes: @[u8],
             next_input_offset: u64,
-            transcode_mode: |encoding_domains|::TranscodeMode,
+            transcode_mode: DecodeMode,
             destination: @mutable [u8],
             written_length: u64,
             total_capacity: u64,
@@ -180,7 +212,7 @@ public machine windows1252_to_utf8(
     machine decode_loop(
         bytes: @[u8],
         input_offset: u64,
-        transcode_mode: |encoding_domains|::TranscodeMode,
+        transcode_mode: DecodeMode,
         destination: @mutable [u8],
         written_length: u64,
         had_replacements: bool8
@@ -200,7 +232,7 @@ public machine windows1252_to_utf8(
         machine step_decode(
             bytes: @[u8],
             input_offset: u64,
-            transcode_mode: |encoding_domains|::TranscodeMode,
+            transcode_mode: DecodeMode,
             destination: @mutable [u8],
             written_length: u64,
             had_replacements: bool8
@@ -221,7 +253,7 @@ public machine windows1252_to_utf8(
         machine handle_undefined(
             bytes: @[u8],
             input_offset: u64,
-            transcode_mode: |encoding_domains|::TranscodeMode,
+            transcode_mode: DecodeMode,
             destination: @mutable [u8],
             written_length: u64
         ) -> |encoding_domains|::TranscodeResult
@@ -230,8 +262,9 @@ public machine windows1252_to_utf8(
             terminates by bytes.length - input_offset
         {
             transition transcode_mode {
-                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
-                |encoding_domains|::TranscodeMode::Lossy ->
+                DecodeMode::Web -> emit_scalar(bytes, input_offset + 1u64, transcode_mode, destination, written_length, false, bytes[input_offset] as u32),
+                DecodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                DecodeMode::Lossy ->
                     emit_scalar(bytes, input_offset + 1u64, transcode_mode, destination, written_length, true, |utf8_codec|::UNICODE_REPLACEMENT_SCALAR)
             }
         }

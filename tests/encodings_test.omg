@@ -708,3 +708,43 @@ public machine test_shift_jis_and_euc_jp()
     require_true(|shift_jis|::shift_jis_to_utf8(@zelda_sjis[..], |domains|::TranscodeMode::Strict, @mutable utf8_out[0u64..5u64]) in |domains|::TranscodeResult::BufferTooSmall);
     require_true(|euc_jp|::utf8_to_euc_jp(@zelda_utf8[..], |domains|::TranscodeMode::Strict, @mutable encoded_out[0u64..5u64]) in |domains|::TranscodeResult::BufferTooSmall);
 }
+
+// The web index is total. Check every legacy hole between ordinary
+// ASCII, NUL, the euro sign, a smart quote and the Latin-1 tail.
+public machine test_web_windows1252()
+    satisfies EncodingTests::run
+    crashes? Trap
+{
+    let input_bytes: @[u8] = "A\x00\x80\x81\x8d\x8f\x90\x92\x9d\xff";
+    let expected: @[u8] = "A\x00\xe2\x82\xac\xc2\x81\xc2\x8d\xc2\x8f\xc2\x90\xe2\x80\x99\xc2\x9d\xc3\xbf";
+    mutable output: [u8; 21];
+    output[20] = 42;
+    let decoded: |domains|::TranscodeResult = |windows1252|::web_windows1252_to_utf8(input_bytes, @mutable output[..20]);
+    require_true(
+        match decoded {
+            |domains|::TranscodeResult::Ok { written_length, had_replacements } -> written_length == 20 && !had_replacements,
+            _ -> false
+        }
+    );
+    require_true(@output[..20] == expected && output[20] == 42);
+    require_true(|windows1252|::web_windows1252_to_utf8(input_bytes, @mutable output[..19]) in |domains|::TranscodeResult::BufferTooSmall);
+    require_true(
+        match |windows1252|::web_windows1252_to_utf8("", @mutable output[..0]) {
+            |domains|::TranscodeResult::Ok { written_length, had_replacements } -> written_length == 0 && !had_replacements,
+            _ -> false
+        }
+    );
+    require_true(
+        match |windows1252|::windows1252_to_utf8(input_bytes, |domains|::TranscodeMode::Strict, @mutable output[..]) {
+            |domains|::TranscodeResult::InvalidInput { byte_offset } -> byte_offset == 3,
+            _ -> false
+        }
+    );
+    require_true(
+        match |windows1252|::windows1252_to_utf8("\x81\x8d\x8f\x90\x9d", |domains|::TranscodeMode::Lossy, @mutable output[..]) {
+            |domains|::TranscodeResult::Ok { written_length, had_replacements } -> written_length == 15 && had_replacements,
+            _ -> false
+        }
+    );
+    require_true(@output[..15] == "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd");
+}
