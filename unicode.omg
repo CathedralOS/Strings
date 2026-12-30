@@ -1,0 +1,842 @@
+// Layer 2: Unicode scalar case folding, UAX #29 grapheme cluster boundary stepping,
+// and Latin-1 Supplement canonical decomposition/composition foundation.
+use utf8.omg as utf8_codec;
+
+// ---------------------------------------------------------------------------
+// Case folding (ASCII + Latin-1 Supplement + Latin Extended-A + Greek + Cyrillic)
+// ---------------------------------------------------------------------------
+
+public machine fold_unicode_scalar(
+    scalar_value: u32
+) -> u32
+    reaches none
+{
+    let folded: u32 = match {
+        // ASCII A-Z
+        scalar_value >= 0x0041u32 && scalar_value <= 0x005Au32 -> scalar_value + 0x0020u32,
+        // Micro sign -> Greek small mu
+        scalar_value == 0x00B5u32 -> 0x03BCu32,
+        // Latin-1 Supplement uppercase
+        scalar_value >= 0x00C0u32 && scalar_value <= 0x00D6u32 -> scalar_value + 0x0020u32,
+        scalar_value >= 0x00D8u32 && scalar_value <= 0x00DEu32 -> scalar_value + 0x0020u32,
+        // Latin Extended-A
+        scalar_value >= 0x0100u32 && scalar_value <= 0x012Eu32 && (scalar_value & 1u32) == 0u32 -> scalar_value + 1u32,
+        scalar_value == 0x0130u32 -> 0x0069u32,
+        scalar_value >= 0x0132u32 && scalar_value <= 0x0136u32 && (scalar_value & 1u32) == 0u32 -> scalar_value + 1u32,
+        scalar_value >= 0x0139u32 && scalar_value <= 0x0147u32 && (scalar_value & 1u32) == 1u32 -> scalar_value + 1u32,
+        scalar_value >= 0x014Au32 && scalar_value <= 0x0176u32 && (scalar_value & 1u32) == 0u32 -> scalar_value + 1u32,
+        scalar_value == 0x0178u32 -> 0x00FFu32,
+        scalar_value >= 0x0179u32 && scalar_value <= 0x017Du32 && (scalar_value & 1u32) == 1u32 -> scalar_value + 1u32,
+        scalar_value == 0x017Fu32 -> 0x0073u32,
+        // Greek and Coptic
+        scalar_value == 0x0386u32 -> 0x03ACu32,
+        scalar_value >= 0x0388u32 && scalar_value <= 0x038Au32 -> scalar_value + 0x0025u32,
+        scalar_value == 0x038Cu32 -> 0x03CCu32,
+        scalar_value >= 0x038Eu32 && scalar_value <= 0x038Fu32 -> scalar_value + 0x003Fu32,
+        scalar_value >= 0x0391u32 && scalar_value <= 0x03A1u32 -> scalar_value + 0x0020u32,
+        scalar_value >= 0x03A3u32 && scalar_value <= 0x03ABu32 -> scalar_value + 0x0020u32,
+        scalar_value == 0x03C2u32 -> 0x03C3u32,
+        scalar_value == 0x03CFu32 -> 0x03D7u32,
+        scalar_value == 0x03D0u32 -> 0x03B2u32,
+        scalar_value == 0x03D1u32 -> 0x03B8u32,
+        scalar_value == 0x03D5u32 -> 0x03C6u32,
+        scalar_value == 0x03D6u32 -> 0x03C0u32,
+        scalar_value == 0x03F0u32 -> 0x03BAu32,
+        scalar_value == 0x03F1u32 -> 0x03C1u32,
+        scalar_value == 0x03F4u32 -> 0x03B8u32,
+        scalar_value == 0x03F5u32 -> 0x03B5u32,
+        scalar_value == 0x03F9u32 -> 0x03F2u32,
+        scalar_value >= 0x03FDu32 && scalar_value <= 0x03FFu32 -> scalar_value - 0x0082u32,
+        // Cyrillic
+        scalar_value >= 0x0400u32 && scalar_value <= 0x040Fu32 -> scalar_value + 0x0050u32,
+        scalar_value >= 0x0410u32 && scalar_value <= 0x042Fu32 -> scalar_value + 0x0020u32,
+        scalar_value >= 0x0460u32 && scalar_value <= 0x0480u32 && (scalar_value & 1u32) == 0u32 -> scalar_value + 1u32,
+        scalar_value >= 0x048Au32 && scalar_value <= 0x04BEu32 && (scalar_value & 1u32) == 0u32 -> scalar_value + 1u32,
+        scalar_value == 0x04C0u32 -> 0x04CFu32,
+        scalar_value >= 0x04C1u32 && scalar_value <= 0x04CDu32 && (scalar_value & 1u32) == 1u32 -> scalar_value + 1u32,
+        scalar_value >= 0x04D0u32 && scalar_value <= 0x04FEu32 && (scalar_value & 1u32) == 0u32 -> scalar_value + 1u32,
+        _ -> scalar_value
+    };
+    folded
+}
+
+public machine utf8_equal_ignore_case_basic(
+    left_bytes: @[u8],
+    right_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    compare_scalars(left_bytes, 0u64, right_bytes, 0u64)
+
+    machine compare_scalars(
+        left_slice: @[u8],
+        left_offset: u64,
+        right_slice: @[u8],
+        right_offset: u64
+    ) -> bool8
+        requires left_offset <= left_slice.length && right_offset <= right_slice.length
+        reaches none
+        terminates by left_slice.length - left_offset
+    {
+        transition {
+            left_offset == left_slice.length && right_offset == right_slice.length -> true,
+            left_offset == left_slice.length || right_offset == right_slice.length -> false,
+            _ -> compare_step(left_slice, left_offset, right_slice, right_offset)
+        }
+
+        machine compare_step(
+            left_slice: @[u8],
+            left_offset: u64,
+            right_slice: @[u8],
+            right_offset: u64
+        ) -> bool8
+            requires left_offset < left_slice.length && right_offset < right_slice.length
+            reaches none
+            terminates by left_slice.length - left_offset
+        {
+            let left_decoded: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(left_slice, left_offset);
+            let right_decoded: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(right_slice, right_offset);
+            transition left_decoded {
+                |utf8_codec|::DecodeScalarResult::Ok { scalar_value, byte_length } ->
+                    match_right(left_slice, left_offset, right_slice, right_offset, scalar_value, byte_length, right_decoded),
+                |utf8_codec|::DecodeScalarResult::EndOfInput -> false,
+                |utf8_codec|::DecodeScalarResult::InvalidSequence { .. } -> false
+            }
+        }
+
+        machine match_right(
+            left_slice: @[u8],
+            left_offset: u64,
+            right_slice: @[u8],
+            right_offset: u64,
+            left_scalar: u32,
+            left_step: u64,
+            right_decoded: |utf8_codec|::DecodeScalarResult
+        ) -> bool8
+            requires left_offset < left_slice.length && right_offset < right_slice.length
+            reaches none
+            terminates by left_slice.length - left_offset
+        {
+            transition right_decoded {
+                |utf8_codec|::DecodeScalarResult::Ok { scalar_value, byte_length } ->
+                    check_pair(left_slice, left_offset, right_slice, right_offset, left_scalar, left_step, scalar_value, byte_length),
+                |utf8_codec|::DecodeScalarResult::EndOfInput -> false,
+                |utf8_codec|::DecodeScalarResult::InvalidSequence { .. } -> false
+            }
+        }
+
+        machine check_pair(
+            left_slice: @[u8],
+            left_offset: u64,
+            right_slice: @[u8],
+            right_offset: u64,
+            left_scalar: u32,
+            left_step: u64,
+            right_scalar: u32,
+            right_step: u64
+        ) -> bool8
+            requires left_offset < left_slice.length && right_offset < right_slice.length
+            reaches none
+            terminates by left_slice.length - left_offset
+        {
+            let same_folded: bool8 = fold_unicode_scalar(left_scalar) == fold_unicode_scalar(right_scalar);
+            let steps_valid: bool8 = left_step > 0u64 && left_step <= left_slice.length - left_offset && right_step > 0u64 && right_step <= right_slice.length - right_offset;
+            transition same_folded && steps_valid {
+                true -> compare_scalars(left_slice, left_offset + left_step, right_slice, right_offset + right_step),
+                false -> false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UAX #29 Grapheme Cluster Boundary Stepping
+// ---------------------------------------------------------------------------
+
+data GraphemeBreakClass [copy] {
+    case Cr;
+    case Lf;
+    case Control;
+    case Extend;
+    case Zwj;
+    case SpacingMark;
+    case RegionalIndicator;
+    case HangulL;
+    case HangulV;
+    case HangulT;
+    case HangulLv;
+    case HangulLvt;
+    case ExtendedPictographic;
+    case Other;
+}
+
+machine is_grapheme_extend(
+    scalar_value: u32
+) -> bool8
+    reaches none
+{
+    (scalar_value >= 0x0300u32 && scalar_value <= 0x036Fu32) || (scalar_value >= 0x0483u32 && scalar_value <= 0x0489u32) || (scalar_value >= 0x0591u32
+        && scalar_value <= 0x05BDu32) || scalar_value == 0x05BFu32 || (scalar_value >= 0x05C1u32 && scalar_value <= 0x05C2u32) || (scalar_value >= 0x05C4u32
+        && scalar_value <= 0x05C5u32) || scalar_value == 0x05C7u32 || (scalar_value >= 0x0610u32 && scalar_value <= 0x061Au32) || (scalar_value >= 0x064Bu32
+        && scalar_value <= 0x065Fu32) || scalar_value == 0x0670u32 || (scalar_value >= 0x1AB0u32 && scalar_value <= 0x1AFFu32) || (scalar_value >= 0x1DC0u32
+        && scalar_value <= 0x1DFFu32) || scalar_value == 0x200Cu32 || (scalar_value >= 0x20D0u32 && scalar_value <= 0x20FFu32) || (scalar_value >= 0x3099u32
+        && scalar_value <= 0x309Au32) || (scalar_value >= 0xFE00u32 && scalar_value <= 0xFE0Fu32) || (scalar_value >= 0xFE20u32 && scalar_value <= 0xFE2Fu32)
+        || (scalar_value >= 0x1F3FBu32 && scalar_value <= 0x1F3FFu32) || (scalar_value >= 0xE0020u32 && scalar_value <= 0xE007Fu32) || (scalar_value >= 0xE0100u32
+        && scalar_value <= 0xE01EFu32)
+}
+
+machine is_extended_pictographic(
+    scalar_value: u32
+) -> bool8
+    reaches none
+{
+    (scalar_value >= 0x231Au32 && scalar_value <= 0x231Bu32) || (scalar_value >= 0x23E9u32 && scalar_value <= 0x23F3u32) || (scalar_value >= 0x23F8u32
+        && scalar_value <= 0x23FAu32) || (scalar_value >= 0x2600u32 && scalar_value <= 0x27BFu32) || (scalar_value >= 0x2B50u32 && scalar_value <= 0x2B55u32)
+        || (scalar_value >= 0x1F000u32 && scalar_value <= 0x1F1E5u32) || (scalar_value >= 0x1F200u32 && scalar_value <= 0x1F3FAu32) || (scalar_value >= 0x1F400u32
+        && scalar_value <= 0x1FAFFu32)
+}
+
+machine classify_grapheme_scalar(
+    scalar_value: u32
+) -> GraphemeBreakClass
+    reaches none
+{
+    let extend: bool8 = is_grapheme_extend(scalar_value);
+    let pictographic: bool8 = is_extended_pictographic(scalar_value);
+    let category: GraphemeBreakClass = match {
+        scalar_value == 0x000Du32 -> GraphemeBreakClass::Cr,
+        scalar_value == 0x000Au32 -> GraphemeBreakClass::Lf,
+        scalar_value == 0x200Du32 -> GraphemeBreakClass::Zwj,
+        scalar_value <= 0x001Fu32 || (scalar_value >= 0x007Fu32 && scalar_value <= 0x009Fu32) || scalar_value == 0x00ADu32 || scalar_value == 0x200Bu32 || scalar_value == 0x2028u32 || scalar_value == 0x2029u32 || scalar_value == 0xFEFFu32 ->
+            GraphemeBreakClass::Control,
+        extend -> GraphemeBreakClass::Extend,
+        scalar_value == 0x0903u32 || (scalar_value >= 0x093Eu32 && scalar_value <= 0x0940u32) || (scalar_value >= 0x0949u32 && scalar_value <= 0x094Cu32) ->
+            GraphemeBreakClass::SpacingMark,
+        scalar_value >= 0x1F1E6u32 && scalar_value <= 0x1F1FFu32 -> GraphemeBreakClass::RegionalIndicator,
+        (scalar_value >= 0x1100u32 && scalar_value <= 0x115Fu32) || (scalar_value >= 0xA960u32 && scalar_value <= 0xA97Cu32) -> GraphemeBreakClass::HangulL,
+        (scalar_value >= 0x1160u32 && scalar_value <= 0x11A7u32) || (scalar_value >= 0xD7B0u32 && scalar_value <= 0xD7C6u32) -> GraphemeBreakClass::HangulV,
+        (scalar_value >= 0x11A8u32 && scalar_value <= 0x11FFu32) || (scalar_value >= 0xD7CBu32 && scalar_value <= 0xD7FBu32) -> GraphemeBreakClass::HangulT,
+        scalar_value >= 0xAC00u32 && scalar_value <= 0xD7A3u32 ->
+            match ((scalar_value - 0xAC00u32) % 28u32) == 0u32 {
+                true -> GraphemeBreakClass::HangulLv,
+                false -> GraphemeBreakClass::HangulLvt
+            },
+        pictographic -> GraphemeBreakClass::ExtendedPictographic,
+        _ -> GraphemeBreakClass::Other
+    };
+    category
+}
+
+machine is_control_or_newline(
+    category: GraphemeBreakClass
+) -> bool8
+    reaches none
+{
+    let result: bool8 = match category {
+        GraphemeBreakClass::Cr -> true,
+        GraphemeBreakClass::Lf -> true,
+        GraphemeBreakClass::Control -> true,
+        GraphemeBreakClass::Extend -> false,
+        GraphemeBreakClass::Zwj -> false,
+        GraphemeBreakClass::SpacingMark -> false,
+        GraphemeBreakClass::RegionalIndicator -> false,
+        GraphemeBreakClass::HangulL -> false,
+        GraphemeBreakClass::HangulV -> false,
+        GraphemeBreakClass::HangulT -> false,
+        GraphemeBreakClass::HangulLv -> false,
+        GraphemeBreakClass::HangulLvt -> false,
+        GraphemeBreakClass::ExtendedPictographic -> false,
+        GraphemeBreakClass::Other -> false
+    };
+    result
+}
+
+machine grapheme_should_join(
+    previous_class: GraphemeBreakClass,
+    next_class: GraphemeBreakClass,
+    seen_pictographic_zwj: bool8,
+    ri_odd_count: bool8
+) -> bool8
+    reaches none
+{
+    let previous_is_control: bool8 = is_control_or_newline(previous_class);
+    let next_is_control: bool8 = is_control_or_newline(next_class);
+    let join: bool8 = match {
+        // GB3: CR x LF
+        (previous_class in GraphemeBreakClass::Cr) && (next_class in GraphemeBreakClass::Lf) -> true,
+        // GB4 & GB5: break around Control / CR / LF
+        previous_is_control || next_is_control -> false,
+        // GB6: L x (L | V | LV | LVT)
+        (previous_class in GraphemeBreakClass::HangulL) && ((next_class in GraphemeBreakClass::HangulL) || (next_class in GraphemeBreakClass::HangulV) || (next_class in GraphemeBreakClass::HangulLv) || (next_class in GraphemeBreakClass::HangulLvt)) ->
+            true,
+        // GB7: (LV | V) x (V | T)
+        ((previous_class in GraphemeBreakClass::HangulLv) || (previous_class in GraphemeBreakClass::HangulV)) && ((next_class in GraphemeBreakClass::HangulV) || (next_class in GraphemeBreakClass::HangulT)) ->
+            true,
+        // GB8: (LVT | T) x T
+        ((previous_class in GraphemeBreakClass::HangulLvt) || (previous_class in GraphemeBreakClass::HangulT)) && (next_class in GraphemeBreakClass::HangulT) ->
+            true,
+        // GB9: x (Extend | ZWJ)
+        (next_class in GraphemeBreakClass::Extend) || (next_class in GraphemeBreakClass::Zwj) -> true,
+        // GB9a: x SpacingMark
+        next_class in GraphemeBreakClass::SpacingMark -> true,
+        // GB11: ExtPict Extend* ZWJ x ExtPict
+        seen_pictographic_zwj && (next_class in GraphemeBreakClass::ExtendedPictographic) -> true,
+        // GB12/GB13: RI x RI when odd number of preceding RIs in cluster
+        ri_odd_count && (next_class in GraphemeBreakClass::RegionalIndicator) -> true,
+        _ -> false
+    };
+    join
+}
+
+public machine next_grapheme_boundary(
+    input_bytes: @[u8],
+    byte_offset: u64
+) -> u64
+    reaches none
+    ensures result <= input_bytes.length
+{
+    transition byte_offset >= input_bytes.length {
+        true -> input_bytes.length,
+        false -> start_cluster(input_bytes, byte_offset)
+    }
+
+    machine start_cluster(
+        bytes: @[u8],
+        start_offset: u64
+    ) -> u64
+        requires start_offset < bytes.length
+        reaches none
+        ensures result <= bytes.length
+    {
+        let first_decoded: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(bytes, start_offset);
+        transition first_decoded {
+            |utf8_codec|::DecodeScalarResult::Ok { scalar_value, byte_length } -> advance_from_first(bytes, start_offset, scalar_value, byte_length),
+            |utf8_codec|::DecodeScalarResult::EndOfInput -> bytes.length,
+            |utf8_codec|::DecodeScalarResult::InvalidSequence { byte_length } -> advance_invalid(bytes, start_offset, byte_length)
+        }
+    }
+
+    machine advance_invalid(
+        bytes: @[u8],
+        start_offset: u64,
+        byte_length: u64
+    ) -> u64
+        requires start_offset < bytes.length
+        reaches none
+        ensures result <= bytes.length
+    {
+        let step: u64 = match byte_length > 0u64 && byte_length <= bytes.length - start_offset {
+            true -> byte_length,
+            false -> 1u64
+        };
+        start_offset + step
+    }
+
+    machine advance_from_first(
+        bytes: @[u8],
+        start_offset: u64,
+        first_scalar: u32,
+        first_length: u64
+    ) -> u64
+        requires start_offset < bytes.length
+        reaches none
+        ensures result <= bytes.length
+    {
+        let step: u64 = match first_length > 0u64 && first_length <= bytes.length - start_offset {
+            true -> first_length,
+            false -> 1u64
+        };
+        let first_class: GraphemeBreakClass = classify_grapheme_scalar(first_scalar);
+        let in_pictographic: bool8 = first_class in GraphemeBreakClass::ExtendedPictographic;
+        let ri_odd: bool8 = first_class in GraphemeBreakClass::RegionalIndicator;
+        extend_cluster(bytes, start_offset + step, first_class, in_pictographic, false, ri_odd)
+    }
+
+    machine extend_cluster(
+        bytes: @[u8],
+        cursor_offset: u64,
+        previous_class: GraphemeBreakClass,
+        in_pictographic: bool8,
+        seen_pictographic_zwj: bool8,
+        ri_odd_count: bool8
+    ) -> u64
+        requires cursor_offset <= bytes.length
+        reaches none
+        ensures result <= bytes.length
+        terminates by bytes.length - cursor_offset
+    {
+        transition cursor_offset == bytes.length {
+            true -> bytes.length,
+            false -> inspect_next(bytes, cursor_offset, previous_class, in_pictographic, seen_pictographic_zwj, ri_odd_count)
+        }
+
+        machine inspect_next(
+            bytes: @[u8],
+            cursor_offset: u64,
+            previous_class: GraphemeBreakClass,
+            in_pictographic: bool8,
+            seen_pictographic_zwj: bool8,
+            ri_odd_count: bool8
+        ) -> u64
+            requires cursor_offset < bytes.length
+            reaches none
+            ensures result <= bytes.length
+            terminates by bytes.length - cursor_offset
+        {
+            let next_decoded: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(bytes, cursor_offset);
+            transition next_decoded {
+                |utf8_codec|::DecodeScalarResult::Ok { scalar_value, byte_length } ->
+                    decide_join(bytes, cursor_offset, previous_class, in_pictographic, seen_pictographic_zwj, ri_odd_count, scalar_value, byte_length),
+                |utf8_codec|::DecodeScalarResult::EndOfInput -> cursor_offset,
+                |utf8_codec|::DecodeScalarResult::InvalidSequence { .. } -> cursor_offset
+            }
+        }
+
+        machine decide_join(
+            bytes: @[u8],
+            cursor_offset: u64,
+            previous_class: GraphemeBreakClass,
+            in_pictographic: bool8,
+            seen_pictographic_zwj: bool8,
+            ri_odd_count: bool8,
+            next_scalar: u32,
+            next_length: u64
+        ) -> u64
+            requires cursor_offset < bytes.length
+            reaches none
+            ensures result <= bytes.length
+            terminates by bytes.length - cursor_offset
+        {
+            let next_class: GraphemeBreakClass = classify_grapheme_scalar(next_scalar);
+            let should_join: bool8 = grapheme_should_join(previous_class, next_class, seen_pictographic_zwj, ri_odd_count);
+            let step: u64 = match next_length > 0u64 && next_length <= bytes.length - cursor_offset {
+                true -> next_length,
+                false -> 1u64
+            };
+            let next_in_pictographic: bool8 = match {
+                next_class in GraphemeBreakClass::ExtendedPictographic -> true,
+                in_pictographic && (next_class in GraphemeBreakClass::Extend) -> true,
+                _ -> false
+            };
+            let next_seen_zwj: bool8 = in_pictographic && (next_class in GraphemeBreakClass::Zwj);
+            let next_ri_odd: bool8 = match next_class in GraphemeBreakClass::RegionalIndicator {
+                true -> !ri_odd_count,
+                false -> false
+            };
+            transition should_join {
+                true -> extend_cluster(bytes, cursor_offset + step, next_class, next_in_pictographic, next_seen_zwj, next_ri_odd),
+                false -> cursor_offset
+            }
+        }
+    }
+}
+
+public machine prev_grapheme_boundary(
+    input_bytes: @[u8],
+    byte_offset: u64
+) -> u64
+    reaches none
+    ensures result <= input_bytes.length
+{
+    let target_offset: u64 = match byte_offset <= input_bytes.length {
+        true -> byte_offset,
+        false -> input_bytes.length
+    };
+    transition target_offset == 0u64 {
+        true -> 0u64,
+        false -> scan_clusters(input_bytes, 0u64, target_offset)
+    }
+
+    machine scan_clusters(
+        bytes: @[u8],
+        cluster_start: u64,
+        target_offset: u64
+    ) -> u64
+        requires cluster_start <= target_offset && target_offset <= bytes.length
+        reaches none
+        ensures result <= bytes.length
+        terminates by target_offset - cluster_start
+    {
+        transition cluster_start == target_offset {
+            true -> cluster_start,
+            false -> step_cluster(bytes, cluster_start, target_offset)
+        }
+
+        machine step_cluster(
+            bytes: @[u8],
+            cluster_start: u64,
+            target_offset: u64
+        ) -> u64
+            requires cluster_start < target_offset && target_offset <= bytes.length
+            reaches none
+            ensures result <= bytes.length
+            terminates by target_offset - cluster_start
+        {
+            let cluster_end: u64 = next_grapheme_boundary(bytes, cluster_start);
+            transition cluster_end > cluster_start && cluster_end < target_offset {
+                true -> scan_clusters(bytes, cluster_end, target_offset),
+                false -> cluster_start
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Latin-1 Supplement Canonical Decomposition & Composition Foundation
+// ---------------------------------------------------------------------------
+
+public data CanonicalDecomposition [copy] {
+    base_scalar: u32;
+    combining_mark: u32;
+    decomposed: bool8;
+}
+
+public data CanonicalComposition [copy] {
+    case Composed(scalar_value: u32);
+    case None;
+}
+
+public machine decompose_latin1_scalar(
+    scalar_value: u32
+) -> CanonicalDecomposition
+    reaches none
+{
+    let outcome: CanonicalDecomposition = match scalar_value {
+        0x00C0u32 -> CanonicalDecomposition {
+                base_scalar: 0x0041u32,
+                combining_mark: 0x0300u32,
+                decomposed: true
+            },
+        0x00C1u32 -> CanonicalDecomposition {
+                base_scalar: 0x0041u32,
+                combining_mark: 0x0301u32,
+                decomposed: true
+            },
+        0x00C2u32 -> CanonicalDecomposition {
+                base_scalar: 0x0041u32,
+                combining_mark: 0x0302u32,
+                decomposed: true
+            },
+        0x00C3u32 -> CanonicalDecomposition {
+                base_scalar: 0x0041u32,
+                combining_mark: 0x0303u32,
+                decomposed: true
+            },
+        0x00C4u32 -> CanonicalDecomposition {
+                base_scalar: 0x0041u32,
+                combining_mark: 0x0308u32,
+                decomposed: true
+            },
+        0x00C5u32 -> CanonicalDecomposition {
+                base_scalar: 0x0041u32,
+                combining_mark: 0x030Au32,
+                decomposed: true
+            },
+        0x00C7u32 -> CanonicalDecomposition {
+                base_scalar: 0x0043u32,
+                combining_mark: 0x0327u32,
+                decomposed: true
+            },
+        0x00C8u32 -> CanonicalDecomposition {
+                base_scalar: 0x0045u32,
+                combining_mark: 0x0300u32,
+                decomposed: true
+            },
+        0x00C9u32 -> CanonicalDecomposition {
+                base_scalar: 0x0045u32,
+                combining_mark: 0x0301u32,
+                decomposed: true
+            },
+        0x00CAu32 -> CanonicalDecomposition {
+                base_scalar: 0x0045u32,
+                combining_mark: 0x0302u32,
+                decomposed: true
+            },
+        0x00CBu32 -> CanonicalDecomposition {
+                base_scalar: 0x0045u32,
+                combining_mark: 0x0308u32,
+                decomposed: true
+            },
+        0x00CCu32 -> CanonicalDecomposition {
+                base_scalar: 0x0049u32,
+                combining_mark: 0x0300u32,
+                decomposed: true
+            },
+        0x00CDu32 -> CanonicalDecomposition {
+                base_scalar: 0x0049u32,
+                combining_mark: 0x0301u32,
+                decomposed: true
+            },
+        0x00CEu32 -> CanonicalDecomposition {
+                base_scalar: 0x0049u32,
+                combining_mark: 0x0302u32,
+                decomposed: true
+            },
+        0x00CFu32 -> CanonicalDecomposition {
+                base_scalar: 0x0049u32,
+                combining_mark: 0x0308u32,
+                decomposed: true
+            },
+        0x00D1u32 -> CanonicalDecomposition {
+                base_scalar: 0x004Eu32,
+                combining_mark: 0x0303u32,
+                decomposed: true
+            },
+        0x00D2u32 -> CanonicalDecomposition {
+                base_scalar: 0x004Fu32,
+                combining_mark: 0x0300u32,
+                decomposed: true
+            },
+        0x00D3u32 -> CanonicalDecomposition {
+                base_scalar: 0x004Fu32,
+                combining_mark: 0x0301u32,
+                decomposed: true
+            },
+        0x00D4u32 -> CanonicalDecomposition {
+                base_scalar: 0x004Fu32,
+                combining_mark: 0x0302u32,
+                decomposed: true
+            },
+        0x00D5u32 -> CanonicalDecomposition {
+                base_scalar: 0x004Fu32,
+                combining_mark: 0x0303u32,
+                decomposed: true
+            },
+        0x00D6u32 -> CanonicalDecomposition {
+                base_scalar: 0x004Fu32,
+                combining_mark: 0x0308u32,
+                decomposed: true
+            },
+        0x00D9u32 -> CanonicalDecomposition {
+                base_scalar: 0x0055u32,
+                combining_mark: 0x0300u32,
+                decomposed: true
+            },
+        0x00DAu32 -> CanonicalDecomposition {
+                base_scalar: 0x0055u32,
+                combining_mark: 0x0301u32,
+                decomposed: true
+            },
+        0x00DBu32 -> CanonicalDecomposition {
+                base_scalar: 0x0055u32,
+                combining_mark: 0x0302u32,
+                decomposed: true
+            },
+        0x00DCu32 -> CanonicalDecomposition {
+                base_scalar: 0x0055u32,
+                combining_mark: 0x0308u32,
+                decomposed: true
+            },
+        0x00DDu32 -> CanonicalDecomposition {
+                base_scalar: 0x0059u32,
+                combining_mark: 0x0301u32,
+                decomposed: true
+            },
+        0x00E0u32 -> CanonicalDecomposition {
+                base_scalar: 0x0061u32,
+                combining_mark: 0x0300u32,
+                decomposed: true
+            },
+        0x00E1u32 -> CanonicalDecomposition {
+                base_scalar: 0x0061u32,
+                combining_mark: 0x0301u32,
+                decomposed: true
+            },
+        0x00E2u32 -> CanonicalDecomposition {
+                base_scalar: 0x0061u32,
+                combining_mark: 0x0302u32,
+                decomposed: true
+            },
+        0x00E3u32 -> CanonicalDecomposition {
+                base_scalar: 0x0061u32,
+                combining_mark: 0x0303u32,
+                decomposed: true
+            },
+        0x00E4u32 -> CanonicalDecomposition {
+                base_scalar: 0x0061u32,
+                combining_mark: 0x0308u32,
+                decomposed: true
+            },
+        0x00E5u32 -> CanonicalDecomposition {
+                base_scalar: 0x0061u32,
+                combining_mark: 0x030Au32,
+                decomposed: true
+            },
+        0x00E7u32 -> CanonicalDecomposition {
+                base_scalar: 0x0063u32,
+                combining_mark: 0x0327u32,
+                decomposed: true
+            },
+        0x00E8u32 -> CanonicalDecomposition {
+                base_scalar: 0x0065u32,
+                combining_mark: 0x0300u32,
+                decomposed: true
+            },
+        0x00E9u32 -> CanonicalDecomposition {
+                base_scalar: 0x0065u32,
+                combining_mark: 0x0301u32,
+                decomposed: true
+            },
+        0x00EAu32 -> CanonicalDecomposition {
+                base_scalar: 0x0065u32,
+                combining_mark: 0x0302u32,
+                decomposed: true
+            },
+        0x00EBu32 -> CanonicalDecomposition {
+                base_scalar: 0x0065u32,
+                combining_mark: 0x0308u32,
+                decomposed: true
+            },
+        0x00ECu32 -> CanonicalDecomposition {
+                base_scalar: 0x0069u32,
+                combining_mark: 0x0300u32,
+                decomposed: true
+            },
+        0x00EDu32 -> CanonicalDecomposition {
+                base_scalar: 0x0069u32,
+                combining_mark: 0x0301u32,
+                decomposed: true
+            },
+        0x00EEu32 -> CanonicalDecomposition {
+                base_scalar: 0x0069u32,
+                combining_mark: 0x0302u32,
+                decomposed: true
+            },
+        0x00EFu32 -> CanonicalDecomposition {
+                base_scalar: 0x0069u32,
+                combining_mark: 0x0308u32,
+                decomposed: true
+            },
+        0x00F1u32 -> CanonicalDecomposition {
+                base_scalar: 0x006Eu32,
+                combining_mark: 0x0303u32,
+                decomposed: true
+            },
+        0x00F2u32 -> CanonicalDecomposition {
+                base_scalar: 0x006Fu32,
+                combining_mark: 0x0300u32,
+                decomposed: true
+            },
+        0x00F3u32 -> CanonicalDecomposition {
+                base_scalar: 0x006Fu32,
+                combining_mark: 0x0301u32,
+                decomposed: true
+            },
+        0x00F4u32 -> CanonicalDecomposition {
+                base_scalar: 0x006Fu32,
+                combining_mark: 0x0302u32,
+                decomposed: true
+            },
+        0x00F5u32 -> CanonicalDecomposition {
+                base_scalar: 0x006Fu32,
+                combining_mark: 0x0303u32,
+                decomposed: true
+            },
+        0x00F6u32 -> CanonicalDecomposition {
+                base_scalar: 0x006Fu32,
+                combining_mark: 0x0308u32,
+                decomposed: true
+            },
+        0x00F9u32 -> CanonicalDecomposition {
+                base_scalar: 0x0075u32,
+                combining_mark: 0x0300u32,
+                decomposed: true
+            },
+        0x00FAu32 -> CanonicalDecomposition {
+                base_scalar: 0x0075u32,
+                combining_mark: 0x0301u32,
+                decomposed: true
+            },
+        0x00FBu32 -> CanonicalDecomposition {
+                base_scalar: 0x0075u32,
+                combining_mark: 0x0302u32,
+                decomposed: true
+            },
+        0x00FCu32 -> CanonicalDecomposition {
+                base_scalar: 0x0075u32,
+                combining_mark: 0x0308u32,
+                decomposed: true
+            },
+        0x00FDu32 -> CanonicalDecomposition {
+                base_scalar: 0x0079u32,
+                combining_mark: 0x0301u32,
+                decomposed: true
+            },
+        0x00FFu32 -> CanonicalDecomposition {
+                base_scalar: 0x0079u32,
+                combining_mark: 0x0308u32,
+                decomposed: true
+            },
+        _ -> CanonicalDecomposition {
+                base_scalar: scalar_value,
+                combining_mark: 0u32,
+                decomposed: false
+            }
+    };
+    outcome
+}
+
+public machine compose_latin1_pair(
+    base_scalar: u32,
+    combining_mark: u32
+) -> CanonicalComposition
+    reaches none
+{
+    let outcome: CanonicalComposition = match {
+        base_scalar == 0x0041u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00C0u32 },
+        base_scalar == 0x0041u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00C1u32 },
+        base_scalar == 0x0041u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00C2u32 },
+        base_scalar == 0x0041u32 && combining_mark == 0x0303u32 -> CanonicalComposition::Composed { scalar_value: 0x00C3u32 },
+        base_scalar == 0x0041u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00C4u32 },
+        base_scalar == 0x0041u32 && combining_mark == 0x030Au32 -> CanonicalComposition::Composed { scalar_value: 0x00C5u32 },
+        base_scalar == 0x0043u32 && combining_mark == 0x0327u32 -> CanonicalComposition::Composed { scalar_value: 0x00C7u32 },
+        base_scalar == 0x0045u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00C8u32 },
+        base_scalar == 0x0045u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00C9u32 },
+        base_scalar == 0x0045u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00CAu32 },
+        base_scalar == 0x0045u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00CBu32 },
+        base_scalar == 0x0049u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00CCu32 },
+        base_scalar == 0x0049u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00CDu32 },
+        base_scalar == 0x0049u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00CEu32 },
+        base_scalar == 0x0049u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00CFu32 },
+        base_scalar == 0x004Eu32 && combining_mark == 0x0303u32 -> CanonicalComposition::Composed { scalar_value: 0x00D1u32 },
+        base_scalar == 0x004Fu32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00D2u32 },
+        base_scalar == 0x004Fu32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00D3u32 },
+        base_scalar == 0x004Fu32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00D4u32 },
+        base_scalar == 0x004Fu32 && combining_mark == 0x0303u32 -> CanonicalComposition::Composed { scalar_value: 0x00D5u32 },
+        base_scalar == 0x004Fu32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00D6u32 },
+        base_scalar == 0x0055u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00D9u32 },
+        base_scalar == 0x0055u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00DAu32 },
+        base_scalar == 0x0055u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00DBu32 },
+        base_scalar == 0x0055u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00DCu32 },
+        base_scalar == 0x0059u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00DDu32 },
+        base_scalar == 0x0061u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00E0u32 },
+        base_scalar == 0x0061u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00E1u32 },
+        base_scalar == 0x0061u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00E2u32 },
+        base_scalar == 0x0061u32 && combining_mark == 0x0303u32 -> CanonicalComposition::Composed { scalar_value: 0x00E3u32 },
+        base_scalar == 0x0061u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00E4u32 },
+        base_scalar == 0x0061u32 && combining_mark == 0x030Au32 -> CanonicalComposition::Composed { scalar_value: 0x00E5u32 },
+        base_scalar == 0x0063u32 && combining_mark == 0x0327u32 -> CanonicalComposition::Composed { scalar_value: 0x00E7u32 },
+        base_scalar == 0x0065u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00E8u32 },
+        base_scalar == 0x0065u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00E9u32 },
+        base_scalar == 0x0065u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00EAu32 },
+        base_scalar == 0x0065u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00EBu32 },
+        base_scalar == 0x0069u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00ECu32 },
+        base_scalar == 0x0069u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00EDu32 },
+        base_scalar == 0x0069u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00EEu32 },
+        base_scalar == 0x0069u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00EFu32 },
+        base_scalar == 0x006Eu32 && combining_mark == 0x0303u32 -> CanonicalComposition::Composed { scalar_value: 0x00F1u32 },
+        base_scalar == 0x006Fu32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00F2u32 },
+        base_scalar == 0x006Fu32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00F3u32 },
+        base_scalar == 0x006Fu32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00F4u32 },
+        base_scalar == 0x006Fu32 && combining_mark == 0x0303u32 -> CanonicalComposition::Composed { scalar_value: 0x00F5u32 },
+        base_scalar == 0x006Fu32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00F6u32 },
+        base_scalar == 0x0075u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00F9u32 },
+        base_scalar == 0x0075u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00FAu32 },
+        base_scalar == 0x0075u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00FBu32 },
+        base_scalar == 0x0075u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00FCu32 },
+        base_scalar == 0x0079u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00FDu32 },
+        base_scalar == 0x0079u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00FFu32 },
+        _ -> CanonicalComposition::None
+    };
+    outcome
+}

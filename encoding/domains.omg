@@ -1,0 +1,225 @@
+// Layer 2: Zero-cost nominal encoding domains, BOM detection, and shared transcoding types.
+use {omega}/language/core/collections/byte_observation.omg;
+
+// Canonical UTF-8 slice domain verified by the compiler's `valid_utf8` byte predicate.
+public domain[u8]::Utf8 requires |byte_observation|::valid_utf8(@self [..]);
+
+// Zero-cost borrowed byte-slice carrier for nominal non-UTF-8 encoding domains.
+// Holds no runtime tag or extra metadata beyond the borrowed slice fat pointer.
+public data EncodedBytes<'backing> [copy] {
+    bytes: @'backing [u8];
+}
+
+public domain EncodedBytes::Utf16Le;
+public domain EncodedBytes::Utf16Be;
+public domain EncodedBytes::Utf32Le;
+public domain EncodedBytes::Utf32Be;
+public domain EncodedBytes::Latin1;
+public domain EncodedBytes::Windows1252;
+public domain EncodedBytes::Cp437;
+public domain EncodedBytes::ShiftJis;
+public domain EncodedBytes::EucJp;
+
+public data BomKind [copy] {
+    case None;
+    case Utf8;
+    case Utf16Le;
+    case Utf16Be;
+    case Utf32Le;
+    case Utf32Be;
+}
+
+public data BomDetection [copy] {
+    kind: BomKind;
+    byte_length: u64;
+}
+
+public data TranscodeMode [copy] {
+    case Strict;
+    case Lossy;
+}
+
+public data TranscodeResult [copy] {
+    case Ok(written_length: u64, had_replacements: bool8);
+    case InvalidInput(byte_offset: u64);
+    case BufferTooSmall;
+}
+
+public data AdmittedUtf8<'backing> [copy] {
+    case Valid(bytes: @'backing [u8] in Utf8);
+    case Invalid;
+}
+
+public data AdmittedUtf16Le<'backing> [copy] {
+    case Valid(view: EncodedBytes<'backing> in Utf16Le);
+    case Invalid;
+}
+
+public data AdmittedUtf16Be<'backing> [copy] {
+    case Valid(view: EncodedBytes<'backing> in Utf16Be);
+    case Invalid;
+}
+
+public data AdmittedUtf32Le<'backing> [copy] {
+    case Valid(view: EncodedBytes<'backing> in Utf32Le);
+    case Invalid;
+}
+
+public data AdmittedUtf32Be<'backing> [copy] {
+    case Valid(view: EncodedBytes<'backing> in Utf32Be);
+    case Invalid;
+}
+
+public data AdmittedWindows1252<'backing> [copy] {
+    case Valid(view: EncodedBytes<'backing> in Windows1252);
+    case Invalid;
+}
+
+public data AdmittedShiftJis<'backing> [copy] {
+    case Valid(view: EncodedBytes<'backing> in ShiftJis);
+    case Invalid;
+}
+
+public data AdmittedEucJp<'backing> [copy] {
+    case Valid(view: EncodedBytes<'backing> in EucJp);
+    case Invalid;
+}
+
+public machine admit_utf8<'backing>(
+    input_bytes: @'backing [u8]
+) -> AdmittedUtf8<'backing>
+    reaches none
+{
+    let is_valid: bool8 = |byte_observation|::valid_utf8(input_bytes);
+    transition is_valid {
+        true -> AdmittedUtf8::Valid { bytes: input_bytes as + Utf8 },
+        false -> AdmittedUtf8::Invalid
+    }
+}
+
+public machine utf8_as_bytes<'backing>(
+    text_bytes: @'backing [u8] in Utf8
+) -> @'backing [u8]
+    reaches none
+{
+    text_bytes as - Utf8
+}
+
+public machine utf16_le_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in Utf16Le
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - Utf16Le;
+    unwrapped.bytes
+}
+
+public machine utf16_be_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in Utf16Be
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - Utf16Be;
+    unwrapped.bytes
+}
+
+public machine utf32_le_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in Utf32Le
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - Utf32Le;
+    unwrapped.bytes
+}
+
+public machine utf32_be_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in Utf32Be
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - Utf32Be;
+    unwrapped.bytes
+}
+
+public machine as_latin1<'backing>(
+    input_bytes: @'backing [u8]
+) -> EncodedBytes<'backing> in Latin1
+    reaches none
+{
+    let wrapped: EncodedBytes<'backing> = EncodedBytes { bytes: input_bytes };
+    wrapped as + Latin1
+}
+
+public machine latin1_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in Latin1
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - Latin1;
+    unwrapped.bytes
+}
+
+public machine windows1252_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in Windows1252
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - Windows1252;
+    unwrapped.bytes
+}
+
+public machine as_cp437<'backing>(
+    input_bytes: @'backing [u8]
+) -> EncodedBytes<'backing> in Cp437
+    reaches none
+{
+    let wrapped: EncodedBytes<'backing> = EncodedBytes { bytes: input_bytes };
+    wrapped as + Cp437
+}
+
+public machine cp437_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in Cp437
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - Cp437;
+    unwrapped.bytes
+}
+
+public machine shift_jis_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in ShiftJis
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - ShiftJis;
+    unwrapped.bytes
+}
+
+public machine euc_jp_as_bytes<'backing>(
+    encoded_view: EncodedBytes<'backing> in EucJp
+) -> @'backing [u8]
+    reaches none
+{
+    let unwrapped: EncodedBytes<'backing> = encoded_view as - EucJp;
+    unwrapped.bytes
+}
+
+public machine detect_bom(
+    input_bytes: @[u8]
+) -> BomDetection
+    reaches none
+    ensures result.byte_length <= 4u64 && result.byte_length <= input_bytes.length
+{
+    let detected: BomDetection = match {
+        input_bytes.length >= 4u64 && input_bytes[0u64] == 0xFFu8 && input_bytes[1u64] == 0xFEu8 && input_bytes[2u64] == 0x00u8 && input_bytes[3u64] == 0x00u8 ->
+            BomDetection { kind: BomKind::Utf32Le, byte_length: 4u64 },
+        input_bytes.length >= 4u64 && input_bytes[0u64] == 0x00u8 && input_bytes[1u64] == 0x00u8 && input_bytes[2u64] == 0xFEu8 && input_bytes[3u64] == 0xFFu8 ->
+            BomDetection { kind: BomKind::Utf32Be, byte_length: 4u64 },
+        input_bytes.length >= 3u64 && input_bytes[0u64] == 0xEFu8 && input_bytes[1u64] == 0xBBu8 && input_bytes[2u64] == 0xBFu8 ->
+            BomDetection { kind: BomKind::Utf8, byte_length: 3u64 },
+        input_bytes.length >= 2u64 && input_bytes[0u64] == 0xFFu8 && input_bytes[1u64] == 0xFEu8 -> BomDetection { kind: BomKind::Utf16Le, byte_length: 2u64 },
+        input_bytes.length >= 2u64 && input_bytes[0u64] == 0xFEu8 && input_bytes[1u64] == 0xFFu8 -> BomDetection { kind: BomKind::Utf16Be, byte_length: 2u64 },
+        _ -> BomDetection { kind: BomKind::None, byte_length: 0u64 }
+    };
+    detected
+}

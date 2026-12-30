@@ -1,0 +1,455 @@
+// Layer 1: Zero-allocation strict integer parsing and caller-buffered formatting.
+
+const UNSIGNED_MAXIMUM: u64 = 18446744073709551615u64;
+const SIGNED_POSITIVE_MAXIMUM: u64 = 9223372036854775807u64;
+const SIGNED_NEGATIVE_MAGNITUDE: u64 = 9223372036854775808u64;
+const HEX_DIGITS_LOWER: [u8; 16] = "0123456789abcdef";
+const HEX_DIGITS_UPPER: [u8; 16] = "0123456789ABCDEF";
+
+public data ParseUnsignedResult [copy] {
+    case Ok(value: u64);
+    case Empty;
+    case InvalidDigit(byte_index: u64);
+    case Overflow;
+    case InvalidRadix;
+}
+
+public data ParseSignedResult [copy] {
+    case Ok(value: i64);
+    case Empty;
+    case InvalidDigit(byte_index: u64);
+    case Overflow;
+}
+
+public data FormatResult [copy] {
+    case Ok(length: u64);
+    case BufferTooSmall;
+}
+
+machine decode_digit_for_radix(
+    byte_value: u8,
+    radix: u32
+) -> u32
+    requires radix >= 2u32 && radix <= 36u32
+    reaches none
+    ensures result < radix || result == 255u32
+{
+    let raw_digit: u32 = match {
+        byte_value >= 48u8 && byte_value <= 57u8 -> (byte_value - 48u8) as u32,
+        byte_value >= 65u8 && byte_value <= 90u8 -> ((byte_value - 65u8) as u32) + 10u32,
+        byte_value >= 97u8 && byte_value <= 122u8 -> ((byte_value - 97u8) as u32) + 10u32,
+        _ -> 255u32
+    };
+    let checked_digit: u32 = match raw_digit < radix {
+        true -> raw_digit,
+        false -> 255u32
+    };
+    checked_digit
+}
+
+public machine parse_u64_radix(
+    input_bytes: @[u8],
+    radix: u32
+) -> ParseUnsignedResult
+    reaches none
+{
+    transition {
+        radix < 2u32 || radix > 36u32 -> ParseUnsignedResult::InvalidRadix,
+        input_bytes.length == 0u64 -> ParseUnsignedResult::Empty,
+        _ -> accumulate_radix(input_bytes, radix, 0u64, 0u64)
+    }
+
+    machine accumulate_radix(
+        bytes: @[u8],
+        base: u32,
+        byte_index: u64,
+        accumulated: u64
+    ) -> ParseUnsignedResult
+        requires base >= 2u32 && base <= 36u32 && byte_index <= bytes.length
+        reaches none
+        terminates by bytes.length - byte_index
+    {
+        transition byte_index < bytes.length {
+            true -> step_radix(bytes, base, byte_index, accumulated),
+            false -> ParseUnsignedResult::Ok { value: accumulated }
+        }
+
+        machine step_radix(
+            bytes: @[u8],
+            base: u32,
+            byte_index: u64,
+            accumulated: u64
+        ) -> ParseUnsignedResult
+            requires base >= 2u32 && base <= 36u32 && byte_index < bytes.length
+            reaches none
+            terminates by bytes.length - byte_index
+        {
+            let digit_value: u32 = decode_digit_for_radix(bytes[byte_index], base);
+            transition digit_value == 255u32 {
+                true -> ParseUnsignedResult::InvalidDigit { byte_index: byte_index },
+                false -> checked_multiply_add(bytes, base, byte_index, accumulated, digit_value as u64)
+            }
+
+            machine checked_multiply_add(
+                bytes: @[u8],
+                base: u32,
+                byte_index: u64,
+                accumulated: u64,
+                digit: u64
+            ) -> ParseUnsignedResult
+                requires base >= 2u32 && base <= 36u32 && byte_index < bytes.length
+                requires digit < (base as u64)
+                reaches none
+                terminates by bytes.length - byte_index
+            {
+                let base_wide: u64 = base as u64;
+                let max_before_multiply: u64 = UNSIGNED_MAXIMUM / base_wide;
+                let max_remainder: u64 = UNSIGNED_MAXIMUM % base_wide;
+                let would_overflow: bool8 = accumulated > max_before_multiply || (accumulated == max_before_multiply && digit > max_remainder);
+                transition would_overflow {
+                    true -> ParseUnsignedResult::Overflow,
+                    false -> accumulate_radix(bytes, base, byte_index + 1u64, (accumulated *% base_wide) +% digit)
+                }
+            }
+        }
+    }
+}
+
+public machine parse_u64(
+    input_bytes: @[u8]
+) -> ParseUnsignedResult
+    reaches none
+{
+    parse_u64_radix(input_bytes, 10u32)
+}
+
+public machine parse_u64_hex(
+    input_bytes: @[u8]
+) -> ParseUnsignedResult
+    reaches none
+{
+    parse_u64_radix(input_bytes, 16u32)
+}
+
+public machine parse_i64(
+    input_bytes: @[u8]
+) -> ParseSignedResult
+    reaches none
+{
+    transition input_bytes.length == 0u64 {
+        true -> ParseSignedResult::Empty,
+        false -> dispatch_sign(input_bytes)
+    }
+
+    machine dispatch_sign(
+        bytes: @[u8]
+    ) -> ParseSignedResult
+        requires bytes.length > 0u64
+        reaches none
+    {
+        let first_byte: u8 = bytes[0u64];
+        transition {
+            first_byte == 45u8 -> parse_magnitude(bytes, 1u64, true),
+            first_byte == 43u8 -> parse_magnitude(bytes, 1u64, false),
+            _ -> parse_magnitude(bytes, 0u64, false)
+        }
+    }
+
+    machine parse_magnitude(
+        bytes: @[u8],
+        start_index: u64,
+        is_negative: bool8
+    ) -> ParseSignedResult
+        requires start_index <= bytes.length
+        reaches none
+    {
+        transition start_index == bytes.length {
+            true -> ParseSignedResult::Empty,
+            false -> accumulate_signed(bytes, start_index, is_negative, 0u64)
+        }
+    }
+
+    machine accumulate_signed(
+        bytes: @[u8],
+        byte_index: u64,
+        is_negative: bool8,
+        magnitude: u64
+    ) -> ParseSignedResult
+        requires byte_index <= bytes.length
+        reaches none
+        terminates by bytes.length - byte_index
+    {
+        transition byte_index < bytes.length {
+            true -> step_signed(bytes, byte_index, is_negative, magnitude),
+            false -> finish_signed(is_negative, magnitude)
+        }
+
+        machine step_signed(
+            bytes: @[u8],
+            byte_index: u64,
+            is_negative: bool8,
+            magnitude: u64
+        ) -> ParseSignedResult
+            requires byte_index < bytes.length
+            reaches none
+            terminates by bytes.length - byte_index
+        {
+            let digit_value: u32 = decode_digit_for_radix(bytes[byte_index], 10u32);
+            transition digit_value == 255u32 {
+                true -> ParseSignedResult::InvalidDigit { byte_index: byte_index },
+                false -> checked_signed_step(bytes, byte_index, is_negative, magnitude, digit_value as u64)
+            }
+
+            machine checked_signed_step(
+                bytes: @[u8],
+                byte_index: u64,
+                is_negative: bool8,
+                magnitude: u64,
+                digit: u64
+            ) -> ParseSignedResult
+                requires byte_index < bytes.length && digit < 10u64
+                reaches none
+                terminates by bytes.length - byte_index
+            {
+                let limit_magnitude: u64 = match is_negative {
+                    true -> SIGNED_NEGATIVE_MAGNITUDE,
+                    false -> SIGNED_POSITIVE_MAXIMUM
+                };
+                let max_before_multiply: u64 = limit_magnitude / 10u64;
+                let max_remainder: u64 = limit_magnitude % 10u64;
+                let would_overflow: bool8 = magnitude > max_before_multiply || (magnitude == max_before_multiply && digit > max_remainder);
+                transition would_overflow {
+                    true -> ParseSignedResult::Overflow,
+                    false -> accumulate_signed(bytes, byte_index + 1u64, is_negative, (magnitude *% 10u64) +% digit)
+                }
+            }
+        }
+
+        machine finish_signed(
+            is_negative: bool8,
+            magnitude: u64
+        ) -> ParseSignedResult
+            reaches none
+        {
+            transition {
+                !is_negative && magnitude <= SIGNED_POSITIVE_MAXIMUM -> ParseSignedResult::Ok { value: magnitude as i64 },
+                is_negative && magnitude == SIGNED_NEGATIVE_MAGNITUDE -> ParseSignedResult::Ok { value: (-9223372036854775807i64) - 1i64 },
+                is_negative && magnitude <= SIGNED_POSITIVE_MAXIMUM -> ParseSignedResult::Ok { value: 0i64 - (magnitude as i64) },
+                _ -> ParseSignedResult::Overflow
+            }
+        }
+    }
+}
+
+machine copy_reversed_digits(
+    reversed_digits: @[u8; 20],
+    digit_count: u64,
+    output_buffer: @mutable [u8],
+    output_offset: u64
+) -> FormatResult
+    requires digit_count > 0u64 && digit_count <= 20u64
+    requires output_offset <= output_buffer.length
+    reaches none
+{
+    let outcome: FormatResult = match output_buffer.length - output_offset < digit_count {
+        true -> FormatResult::BufferTooSmall,
+        false -> {
+            copy_loop(reversed_digits, digit_count, output_buffer, output_offset, 0u64);
+            FormatResult::Ok { length: output_offset + digit_count }
+        }
+    };
+    outcome
+
+    machine copy_loop(
+        digits: @[u8; 20],
+        count: u64,
+        destination: @mutable [u8],
+        base_offset: u64,
+        written_count: u64
+    )
+        requires count > 0u64 && count <= 20u64
+        requires base_offset <= destination.length && destination.length - base_offset >= count
+        requires written_count <= count
+        reaches none
+        terminates by count - written_count
+    {
+        transition written_count < count {
+            true -> copy_step(digits, count, destination, base_offset, written_count),
+            false -> {}
+        }
+
+        machine copy_step(
+            digits: @[u8; 20],
+            count: u64,
+            destination: @mutable [u8],
+            base_offset: u64,
+            written_count: u64
+        )
+            requires count > 0u64 && count <= 20u64
+            requires base_offset <= destination.length && destination.length - base_offset >= count
+            requires written_count < count
+            reaches none
+            terminates by count - written_count
+        {
+            destination[base_offset + written_count] = digits[count - 1u64 - written_count];
+            copy_loop(digits, count, destination, base_offset, written_count + 1u64)
+        }
+    }
+}
+
+machine collect_decimal_digits(
+    remaining_value: u64,
+    digits: @mutable [u8; 20],
+    digit_count: u64
+) -> u64
+    requires digit_count < 20u64
+    reaches none
+    ensures result >= 1u64 && result <= 20u64
+    terminates by 20u64 - digit_count
+{
+    let remainder_byte: u8 = (remaining_value % 10u64) as u8;
+    digits[digit_count] = 48u8 + remainder_byte;
+    let next_value: u64 = remaining_value / 10u64;
+    let next_count: u64 = digit_count + 1u64;
+    transition next_value > 0u64 && next_count < 20u64 {
+        true -> collect_decimal_digits(next_value, digits, next_count),
+        false -> next_count
+    }
+}
+
+public machine format_u64(
+    value: u64,
+    output_buffer: @mutable [u8]
+) -> FormatResult
+    reaches none
+{
+    mutable reversed_digits: [u8; 20];
+    let digit_count: u64 = collect_decimal_digits(value, @mutable reversed_digits, 0u64);
+    copy_reversed_digits(@reversed_digits, digit_count, output_buffer, 0u64)
+}
+
+public machine format_i64(
+    value: i64,
+    output_buffer: @mutable [u8]
+) -> FormatResult
+    reaches none
+{
+    transition value < 0i64 {
+        true -> format_negative(value, output_buffer),
+        false -> format_u64(value as u64, output_buffer)
+    }
+
+    machine format_negative(
+        negative_value: i64,
+        destination: @mutable [u8]
+    ) -> FormatResult
+        requires negative_value < 0i64
+        reaches none
+    {
+        let magnitude: u64 = match negative_value == (-9223372036854775807i64) - 1i64 {
+            true -> SIGNED_NEGATIVE_MAGNITUDE,
+            false -> (0i64 - negative_value) as u64
+        };
+        mutable reversed_digits: [u8; 20];
+        let digit_count: u64 = collect_decimal_digits(magnitude, @mutable reversed_digits, 0u64);
+        let outcome: FormatResult = match destination.length < digit_count + 1u64 {
+            true -> FormatResult::BufferTooSmall,
+            false -> {
+                destination[0u64] = 45u8;
+                copy_reversed_digits(@reversed_digits, digit_count, destination, 1u64)
+            }
+        };
+        outcome
+    }
+}
+
+machine collect_hex_digits(
+    remaining_value: u64,
+    digit_table: @[u8; 16],
+    digits: @mutable [u8; 20],
+    digit_count: u64
+) -> u64
+    requires digit_count < 16u64
+    reaches none
+    ensures result >= 1u64 && result <= 16u64
+    terminates by 16u64 - digit_count
+{
+    let nibble_index: u64 = remaining_value & 15u64;
+    digits[digit_count] = digit_table[nibble_index];
+    let next_value: u64 = remaining_value >> 4u64;
+    let next_count: u64 = digit_count + 1u64;
+    transition next_value > 0u64 && next_count < 16u64 {
+        true -> collect_hex_digits(next_value, digit_table, digits, next_count),
+        false -> next_count
+    }
+}
+
+public machine format_u64_hex(
+    value: u64,
+    uppercase: bool8,
+    output_buffer: @mutable [u8]
+) -> FormatResult
+    reaches none
+{
+    mutable reversed_digits: [u8; 20];
+    let digit_count: u64 = match uppercase {
+        true -> collect_hex_digits(value, @HEX_DIGITS_UPPER, @mutable reversed_digits, 0u64),
+        false -> collect_hex_digits(value, @HEX_DIGITS_LOWER, @mutable reversed_digits, 0u64)
+    };
+    copy_reversed_digits(@reversed_digits, digit_count, output_buffer, 0u64)
+}
+
+public machine format_u64_hex_padded(
+    value: u64,
+    minimum_digits: u64,
+    uppercase: bool8,
+    output_buffer: @mutable [u8]
+) -> FormatResult
+    reaches none
+{
+    mutable reversed_digits: [u8; 20];
+    let digit_count: u64 = match uppercase {
+        true -> collect_hex_digits(value, @HEX_DIGITS_UPPER, @mutable reversed_digits, 0u64),
+        false -> collect_hex_digits(value, @HEX_DIGITS_LOWER, @mutable reversed_digits, 0u64)
+    };
+    let padding_count: u64 = match minimum_digits > digit_count {
+        true -> minimum_digits - digit_count,
+        false -> 0u64
+    };
+    let outcome: FormatResult = match output_buffer.length < digit_count || output_buffer.length - digit_count < padding_count {
+        true -> FormatResult::BufferTooSmall,
+        false -> {
+            write_zero_padding(output_buffer, 0u64, padding_count);
+            copy_reversed_digits(@reversed_digits, digit_count, output_buffer, padding_count)
+        }
+    };
+    outcome
+
+    machine write_zero_padding(
+        destination: @mutable [u8],
+        write_index: u64,
+        total_zeros: u64
+    )
+        requires write_index <= total_zeros && total_zeros <= destination.length
+        reaches none
+        terminates by total_zeros - write_index
+    {
+        transition write_index < total_zeros {
+            true -> write_zero_step(destination, write_index, total_zeros),
+            false -> {}
+        }
+
+        machine write_zero_step(
+            destination: @mutable [u8],
+            write_index: u64,
+            total_zeros: u64
+        )
+            requires write_index < total_zeros && total_zeros <= destination.length
+            reaches none
+            terminates by total_zeros - write_index
+        {
+            destination[write_index] = 48u8;
+            write_zero_padding(destination, write_index + 1u64, total_zeros)
+        }
+    }
+}

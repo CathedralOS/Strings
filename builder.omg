@@ -1,0 +1,277 @@
+// Layer 3: Caller-backed UTF-8 string builder (`reaches none`, zero `{system}` dependency)
+// maintaining valid UTF-8 output across typed UTF-8, scalar, and formatted numeric appends.
+use {omega}/language/core/collections/byte_observation.omg;
+use {omega}/language/core/collections/slice.omg as slice_ops;
+use encoding/domains.omg as encoding_domains;
+use integer.omg as integer_format;
+use utf8.omg as utf8_codec;
+
+public data Utf8Builder [copy] {
+    length: u64;
+    overflowed: bool8;
+}
+
+public machine builder_new(
+) -> Utf8Builder
+    reaches none
+    ensures result.length == 0u64 && !result.overflowed
+{
+    Utf8Builder { length: 0u64, overflowed: false }
+}
+
+public machine builder_clear(
+    builder: @mutable Utf8Builder
+)
+    reaches none
+{
+    builder.length = 0u64;
+    builder.overflowed = false;
+}
+
+public machine builder_written<'backing>(
+    backing_buffer: @'backing [u8],
+    builder: Utf8Builder
+) -> @'backing [u8]
+    requires builder.length <= backing_buffer.length
+    reaches none
+    ensures result.length == builder.length
+{
+    @backing_buffer[0u64..builder.length]
+}
+
+public machine builder_as_utf8<'backing>(
+    backing_buffer: @'backing [u8],
+    builder: Utf8Builder
+) -> |encoding_domains|::AdmittedUtf8<'backing>
+    requires builder.length <= backing_buffer.length
+    reaches none
+{
+    |encoding_domains|::admit_utf8(@backing_buffer[0u64..builder.length])
+}
+
+public machine push_utf8(
+    backing_buffer: @mutable [u8],
+    builder: @mutable Utf8Builder,
+    text_bytes: @[u8] in |encoding_domains|::Utf8
+) -> bool8
+    reaches none
+{
+    let raw_bytes: @[u8] = |encoding_domains|::utf8_as_bytes(text_bytes);
+    let current_length: u64 = builder.length;
+    let total_capacity: u64 = backing_buffer.length;
+    let pushed: bool8 = match builder.overflowed || current_length > total_capacity || total_capacity - current_length < raw_bytes.length {
+        true -> {
+            builder.overflowed = true;
+            false
+        },
+        false -> {
+            let copied: bool8 = |slice_ops|::copy_bytes_range(raw_bytes, backing_buffer, 0u64, current_length, raw_bytes.length);
+            match copied {
+                true -> {
+                    builder.length = current_length + raw_bytes.length;
+                    true
+                },
+                false -> {
+                    builder.overflowed = true;
+                    false
+                }
+            }
+        }
+    };
+    pushed
+}
+
+public machine push_checked_utf8(
+    backing_buffer: @mutable [u8],
+    builder: @mutable Utf8Builder,
+    candidate_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let is_valid: bool8 = |byte_observation|::valid_utf8(candidate_bytes);
+    transition is_valid {
+        true -> push_utf8(backing_buffer, builder, candidate_bytes as + |encoding_domains|::Utf8),
+        false -> false
+    }
+}
+
+public machine push_scalar(
+    backing_buffer: @mutable [u8],
+    builder: @mutable Utf8Builder,
+    scalar_value: u32
+) -> bool8
+    reaches none
+{
+    let current_length: u64 = builder.length;
+    let total_capacity: u64 = backing_buffer.length;
+    let pushed: bool8 = match builder.overflowed || current_length > total_capacity {
+        true -> {
+            builder.overflowed = true;
+            false
+        },
+        false -> {
+            let encoded: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(
+                scalar_value,
+                @mutable backing_buffer[current_length..total_capacity]
+            );
+            match encoded {
+                |utf8_codec|::EncodeScalarResult::Ok { length } ->
+                    match length <= total_capacity - current_length {
+                        true -> {
+                            builder.length = current_length + length;
+                            true
+                        },
+                        false -> {
+                            builder.overflowed = true;
+                            false
+                        }
+                    },
+                |utf8_codec|::EncodeScalarResult::BufferTooSmall -> {
+                    builder.overflowed = true;
+                    false
+                },
+                |utf8_codec|::EncodeScalarResult::InvalidScalar -> false
+            }
+        }
+    };
+    pushed
+}
+
+machine commit_numeric_format(
+    builder: @mutable Utf8Builder,
+    start_length: u64,
+    total_capacity: u64,
+    outcome: |integer_format|::FormatResult
+) -> bool8
+    requires start_length <= total_capacity
+    reaches none
+{
+    let committed: bool8 = match outcome {
+        |integer_format|::FormatResult::Ok { length } ->
+            match length <= total_capacity - start_length {
+                true -> {
+                    builder.length = start_length + length;
+                    true
+                },
+                false -> {
+                    builder.overflowed = true;
+                    false
+                }
+            },
+        |integer_format|::FormatResult::BufferTooSmall -> {
+            builder.overflowed = true;
+            false
+        }
+    };
+    committed
+}
+
+public machine push_u64(
+    backing_buffer: @mutable [u8],
+    builder: @mutable Utf8Builder,
+    value: u64
+) -> bool8
+    reaches none
+{
+    let start_length: u64 = builder.length;
+    let total_capacity: u64 = backing_buffer.length;
+    let pushed: bool8 = match builder.overflowed || start_length > total_capacity {
+        true -> {
+            builder.overflowed = true;
+            false
+        },
+        false -> {
+            let outcome: |integer_format|::FormatResult = |integer_format|::format_u64(value, @mutable backing_buffer[start_length..total_capacity]);
+            commit_numeric_format(builder, start_length, total_capacity, outcome)
+        }
+    };
+    pushed
+}
+
+public machine push_i64(
+    backing_buffer: @mutable [u8],
+    builder: @mutable Utf8Builder,
+    value: i64
+) -> bool8
+    reaches none
+{
+    let start_length: u64 = builder.length;
+    let total_capacity: u64 = backing_buffer.length;
+    let pushed: bool8 = match builder.overflowed || start_length > total_capacity {
+        true -> {
+            builder.overflowed = true;
+            false
+        },
+        false -> {
+            let outcome: |integer_format|::FormatResult = |integer_format|::format_i64(value, @mutable backing_buffer[start_length..total_capacity]);
+            commit_numeric_format(builder, start_length, total_capacity, outcome)
+        }
+    };
+    pushed
+}
+
+public machine push_hex(
+    backing_buffer: @mutable [u8],
+    builder: @mutable Utf8Builder,
+    value: u64,
+    uppercase: bool8
+) -> bool8
+    reaches none
+{
+    let start_length: u64 = builder.length;
+    let total_capacity: u64 = backing_buffer.length;
+    let pushed: bool8 = match builder.overflowed || start_length > total_capacity {
+        true -> {
+            builder.overflowed = true;
+            false
+        },
+        false -> {
+            let outcome: |integer_format|::FormatResult = |integer_format|::format_u64_hex(
+                value,
+                uppercase,
+                @mutable backing_buffer[start_length..total_capacity]
+            );
+            commit_numeric_format(builder, start_length, total_capacity, outcome)
+        }
+    };
+    pushed
+}
+
+public machine push_hex_padded(
+    backing_buffer: @mutable [u8],
+    builder: @mutable Utf8Builder,
+    value: u64,
+    minimum_digits: u64,
+    uppercase: bool8
+) -> bool8
+    reaches none
+{
+    let start_length: u64 = builder.length;
+    let total_capacity: u64 = backing_buffer.length;
+    let pushed: bool8 = match builder.overflowed || start_length > total_capacity {
+        true -> {
+            builder.overflowed = true;
+            false
+        },
+        false -> {
+            let outcome: |integer_format|::FormatResult = |integer_format|::format_u64_hex_padded(
+                value,
+                minimum_digits,
+                uppercase,
+                @mutable backing_buffer[start_length..total_capacity]
+            );
+            commit_numeric_format(builder, start_length, total_capacity, outcome)
+        }
+    };
+    pushed
+}
+
+public machine builder_is_valid_utf8(
+    backing_buffer: @[u8],
+    builder: Utf8Builder
+) -> bool8
+    requires builder.length <= backing_buffer.length
+    reaches none
+{
+    |byte_observation|::valid_utf8(@backing_buffer[0u64..builder.length])
+}

@@ -1,0 +1,204 @@
+// Layer 1: Zero-allocation caller-buffered writer cursor with sticky overflow tracking.
+use {omega}/language/core/collections/slice.omg as slice_ops;
+use integer.omg as integer_format;
+
+public data BufferCursor [copy] {
+    length: u64;
+    overflowed: bool8;
+}
+
+public machine cursor_new(
+) -> BufferCursor
+    reaches none
+    ensures result.length == 0u64 && !result.overflowed
+{
+    BufferCursor { length: 0u64, overflowed: false }
+}
+
+public machine cursor_written<'backing>(
+    output_buffer: @'backing [u8],
+    cursor: BufferCursor
+) -> @'backing [u8]
+    requires cursor.length <= output_buffer.length
+    reaches none
+    ensures result.length == cursor.length
+{
+    @output_buffer[0u64..cursor.length]
+}
+
+public machine write_byte(
+    output_buffer: @mutable [u8],
+    cursor: @mutable BufferCursor,
+    byte_value: u8
+) -> bool8
+    reaches none
+{
+    let current_length: u64 = cursor.length;
+    let written: bool8 = match cursor.overflowed || current_length >= output_buffer.length {
+        true -> {
+            cursor.overflowed = true;
+            false
+        },
+        false -> {
+            output_buffer[current_length] = byte_value;
+            cursor.length = current_length + 1u64;
+            true
+        }
+    };
+    written
+}
+
+public machine write_bytes(
+    output_buffer: @mutable [u8],
+    cursor: @mutable BufferCursor,
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let current_length: u64 = cursor.length;
+    let written: bool8 = match cursor.overflowed || current_length > output_buffer.length || output_buffer.length - current_length < input_bytes.length {
+        true -> {
+            cursor.overflowed = true;
+            false
+        },
+        false -> {
+            let copied: bool8 = |slice_ops|::copy_bytes_range(input_bytes, output_buffer, 0u64, current_length, input_bytes.length);
+            match copied {
+                true -> {
+                    cursor.length = current_length + input_bytes.length;
+                    true
+                },
+                false -> {
+                    cursor.overflowed = true;
+                    false
+                }
+            }
+        }
+    };
+    written
+}
+
+machine commit_format_result(
+    cursor: @mutable BufferCursor,
+    start_length: u64,
+    buffer_length: u64,
+    format_outcome: |integer_format|::FormatResult
+) -> bool8
+    requires start_length <= buffer_length
+    reaches none
+{
+    let committed: bool8 = match format_outcome {
+        |integer_format|::FormatResult::Ok { length } ->
+            match length <= buffer_length - start_length {
+                true -> {
+                    cursor.length = start_length + length;
+                    true
+                },
+                false -> {
+                    cursor.overflowed = true;
+                    false
+                }
+            },
+        |integer_format|::FormatResult::BufferTooSmall -> {
+            cursor.overflowed = true;
+            false
+        }
+    };
+    committed
+}
+
+public machine write_u64(
+    output_buffer: @mutable [u8],
+    cursor: @mutable BufferCursor,
+    value: u64
+) -> bool8
+    reaches none
+{
+    let start_length: u64 = cursor.length;
+    let total_length: u64 = output_buffer.length;
+    let written: bool8 = match cursor.overflowed || start_length > total_length {
+        true -> {
+            cursor.overflowed = true;
+            false
+        },
+        false -> {
+            let outcome: |integer_format|::FormatResult = |integer_format|::format_u64(value, @mutable output_buffer[start_length..total_length]);
+            commit_format_result(cursor, start_length, total_length, outcome)
+        }
+    };
+    written
+}
+
+public machine write_i64(
+    output_buffer: @mutable [u8],
+    cursor: @mutable BufferCursor,
+    value: i64
+) -> bool8
+    reaches none
+{
+    let start_length: u64 = cursor.length;
+    let total_length: u64 = output_buffer.length;
+    let written: bool8 = match cursor.overflowed || start_length > total_length {
+        true -> {
+            cursor.overflowed = true;
+            false
+        },
+        false -> {
+            let outcome: |integer_format|::FormatResult = |integer_format|::format_i64(value, @mutable output_buffer[start_length..total_length]);
+            commit_format_result(cursor, start_length, total_length, outcome)
+        }
+    };
+    written
+}
+
+public machine write_hex(
+    output_buffer: @mutable [u8],
+    cursor: @mutable BufferCursor,
+    value: u64,
+    uppercase: bool8
+) -> bool8
+    reaches none
+{
+    let start_length: u64 = cursor.length;
+    let total_length: u64 = output_buffer.length;
+    let written: bool8 = match cursor.overflowed || start_length > total_length {
+        true -> {
+            cursor.overflowed = true;
+            false
+        },
+        false -> {
+            let outcome: |integer_format|::FormatResult = |integer_format|::format_u64_hex(value, uppercase, @mutable output_buffer[start_length..total_length]);
+            commit_format_result(cursor, start_length, total_length, outcome)
+        }
+    };
+    written
+}
+
+public machine write_hex_padded(
+    output_buffer: @mutable [u8],
+    cursor: @mutable BufferCursor,
+    value: u64,
+    minimum_digits: u64,
+    uppercase: bool8
+) -> bool8
+    reaches none
+{
+    let start_length: u64 = cursor.length;
+    let total_length: u64 = output_buffer.length;
+    let written: bool8 = match cursor.overflowed || start_length > total_length {
+        true -> {
+            cursor.overflowed = true;
+            false
+        },
+        false -> {
+            let outcome: |integer_format|::FormatResult = |integer_format|::format_u64_hex_padded(
+                value,
+                minimum_digits,
+                uppercase,
+                @mutable output_buffer[start_length..total_length]
+            );
+            commit_format_result(cursor, start_length, total_length, outcome)
+        }
+    };
+    written
+}

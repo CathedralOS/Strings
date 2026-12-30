@@ -1,0 +1,12 @@
+use tests/encoding_test.omg as encoding_tests;
+use tests/layer1_test.omg as layer1_tests;
+use tests/unicode_and_builder_test.omg as unicode_builder_tests;
+
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Package { name: "strings" };
+    _ = builder.tests.group::<|layer1_tests|::Layer1Tests::run>();
+    _ = builder.tests.group::<|encoding_tests|::EncodingTests::run>();
+    _ = builder.tests.group::<|unicode_builder_tests|::UnicodeAndBuilderTests::run>();
+}

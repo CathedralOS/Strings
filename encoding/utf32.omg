@@ -1,0 +1,532 @@
+// Layer 2: UTF-32LE and UTF-32BE validation and bidirectional UTF-8 transcoding.
+use encoding/domains.omg as encoding_domains;
+use utf8.omg as utf8_codec;
+
+machine read_u32_ordered(
+    input_bytes: @[u8],
+    byte_offset: u64,
+    big_endian: bool8
+) -> u32
+    requires input_bytes.length >= 4u64 && byte_offset <= input_bytes.length - 4u64
+    reaches none
+{
+    let byte_zero: u32 = input_bytes[byte_offset] as u32;
+    let byte_one: u32 = input_bytes[byte_offset + 1u64] as u32;
+    let byte_two: u32 = input_bytes[byte_offset + 2u64] as u32;
+    let byte_three: u32 = input_bytes[byte_offset + 3u64] as u32;
+    let scalar: u32 = match big_endian {
+        true -> (byte_zero << 24u32) | (byte_one << 16u32) | (byte_two << 8u32) | byte_three,
+        false -> byte_zero | (byte_one << 8u32) | (byte_two << 16u32) | (byte_three << 24u32)
+    };
+    scalar
+}
+
+machine write_u32_ordered(
+    output_buffer: @mutable [u8],
+    byte_offset: u64,
+    scalar_value: u32,
+    big_endian: bool8
+)
+    requires output_buffer.length >= 4u64 && byte_offset <= output_buffer.length - 4u64
+    reaches none
+{
+    let byte_zero: u8 = (scalar_value & 0xFFu32) as u8;
+    let byte_one: u8 = ((scalar_value >> 8u32) & 0xFFu32) as u8;
+    let byte_two: u8 = ((scalar_value >> 16u32) & 0xFFu32) as u8;
+    let byte_three: u8 = ((scalar_value >> 24u32) & 0xFFu32) as u8;
+    match big_endian {
+        true -> {
+            output_buffer[byte_offset] = byte_three;
+            output_buffer[byte_offset + 1u64] = byte_two;
+            output_buffer[byte_offset + 2u64] = byte_one;
+            output_buffer[byte_offset + 3u64] = byte_zero;
+        },
+        false -> {
+            output_buffer[byte_offset] = byte_zero;
+            output_buffer[byte_offset + 1u64] = byte_one;
+            output_buffer[byte_offset + 2u64] = byte_two;
+            output_buffer[byte_offset + 3u64] = byte_three;
+        }
+    };
+}
+
+machine validate_utf32_ordered(
+    input_bytes: @[u8],
+    big_endian: bool8
+) -> bool8
+    reaches none
+{
+    transition (input_bytes.length % 4u64) != 0u64 {
+        true -> false,
+        false -> scan_scalars(input_bytes, 0u64, big_endian)
+    }
+
+    machine scan_scalars(
+        bytes: @[u8],
+        byte_offset: u64,
+        is_big_endian: bool8
+    ) -> bool8
+        requires byte_offset <= bytes.length
+        reaches none
+        terminates by bytes.length - byte_offset
+    {
+        transition byte_offset == bytes.length {
+            true -> true,
+            false -> step_scalar(bytes, byte_offset, is_big_endian)
+        }
+
+        machine step_scalar(
+            bytes: @[u8],
+            byte_offset: u64,
+            is_big_endian: bool8
+        ) -> bool8
+            requires byte_offset < bytes.length
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            transition bytes.length - byte_offset < 4u64 {
+                true -> false,
+                false -> check_scalar(bytes, byte_offset, is_big_endian)
+            }
+        }
+
+        machine check_scalar(
+            bytes: @[u8],
+            byte_offset: u64,
+            is_big_endian: bool8
+        ) -> bool8
+            requires bytes.length >= 4u64 && byte_offset <= bytes.length - 4u64
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            let scalar_value: u32 = read_u32_ordered(bytes, byte_offset, is_big_endian);
+            let valid: bool8 = |utf8_codec|::is_valid_unicode_scalar(scalar_value);
+            transition valid {
+                true -> scan_scalars(bytes, byte_offset + 4u64, is_big_endian),
+                false -> false
+            }
+        }
+    }
+}
+
+public machine validate_utf32_le(
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    validate_utf32_ordered(input_bytes, false)
+}
+
+public machine validate_utf32_be(
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    validate_utf32_ordered(input_bytes, true)
+}
+
+public machine admit_utf32_le<'backing>(
+    input_bytes: @'backing [u8]
+) -> |encoding_domains|::AdmittedUtf32Le<'backing>
+    reaches none
+{
+    let is_valid: bool8 = validate_utf32_le(input_bytes);
+    let wrapped: |encoding_domains|::EncodedBytes<'backing> = |encoding_domains|::EncodedBytes { bytes: input_bytes };
+    transition is_valid {
+        true -> |encoding_domains|::AdmittedUtf32Le::Valid { view: wrapped as + |encoding_domains|::EncodedBytes::Utf32Le },
+        false -> |encoding_domains|::AdmittedUtf32Le::Invalid
+    }
+}
+
+public machine admit_utf32_be<'backing>(
+    input_bytes: @'backing [u8]
+) -> |encoding_domains|::AdmittedUtf32Be<'backing>
+    reaches none
+{
+    let is_valid: bool8 = validate_utf32_be(input_bytes);
+    let wrapped: |encoding_domains|::EncodedBytes<'backing> = |encoding_domains|::EncodedBytes { bytes: input_bytes };
+    transition is_valid {
+        true -> |encoding_domains|::AdmittedUtf32Be::Valid { view: wrapped as + |encoding_domains|::EncodedBytes::Utf32Be },
+        false -> |encoding_domains|::AdmittedUtf32Be::Invalid
+    }
+}
+
+machine utf32_ordered_to_utf8(
+    input_bytes: @[u8],
+    big_endian: bool8,
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    decode_loop(input_bytes, 0u64, big_endian, mode, output_buffer, 0u64, false)
+
+    machine emit_scalar(
+        bytes: @[u8],
+        next_input_offset: u64,
+        is_big_endian: bool8,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8,
+        scalar_value: u32
+    ) -> |encoding_domains|::TranscodeResult
+        requires next_input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - next_input_offset
+    {
+        let total_capacity: u64 = destination.length;
+        let encoded: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(scalar_value, @mutable destination[written_length..total_capacity]);
+        transition encoded {
+            |utf8_codec|::EncodeScalarResult::Ok { length } ->
+                continue_if_valid(
+                    bytes,
+                    next_input_offset,
+                    is_big_endian,
+                    transcode_mode,
+                    destination,
+                    written_length,
+                    total_capacity,
+                    length,
+                    had_replacements
+                ),
+            |utf8_codec|::EncodeScalarResult::BufferTooSmall -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+            |utf8_codec|::EncodeScalarResult::InvalidScalar -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: next_input_offset }
+        }
+
+        machine continue_if_valid(
+            bytes: @[u8],
+            next_input_offset: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            total_capacity: u64,
+            added_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && written_length <= destination.length
+            requires total_capacity == destination.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition added_length <= total_capacity - written_length {
+                true -> decode_loop(bytes, next_input_offset, is_big_endian, transcode_mode, destination, written_length + added_length, had_replacements),
+                false -> |encoding_domains|::TranscodeResult::BufferTooSmall
+            }
+        }
+    }
+
+    machine decode_loop(
+        bytes: @[u8],
+        input_offset: u64,
+        is_big_endian: bool8,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> |encoding_domains|::TranscodeResult
+        requires input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - input_offset
+    {
+        transition input_offset == bytes.length {
+            true -> |encoding_domains|::TranscodeResult::Ok {
+                    written_length: written_length,
+                    had_replacements: had_replacements
+                },
+            false -> step_decode(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements)
+        }
+
+        machine step_decode(
+            bytes: @[u8],
+            input_offset: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition bytes.length - input_offset < 4u64 {
+                true -> handle_truncated_tail(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length),
+                false -> decode_word(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements)
+            }
+        }
+
+        machine handle_truncated_tail(
+            bytes: @[u8],
+            input_offset: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition transcode_mode {
+                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                |encoding_domains|::TranscodeMode::Lossy ->
+                    emit_scalar(bytes, bytes.length, is_big_endian, transcode_mode, destination, written_length, true, |utf8_codec|::UNICODE_REPLACEMENT_SCALAR)
+            }
+        }
+
+        machine decode_word(
+            bytes: @[u8],
+            input_offset: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires bytes.length >= 4u64 && input_offset <= bytes.length - 4u64
+            requires written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let scalar_value: u32 = read_u32_ordered(bytes, input_offset, is_big_endian);
+            let valid: bool8 = |utf8_codec|::is_valid_unicode_scalar(scalar_value);
+            transition valid {
+                true -> emit_scalar(bytes, input_offset + 4u64, is_big_endian, transcode_mode, destination, written_length, had_replacements, scalar_value),
+                false -> handle_invalid_word(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length)
+            }
+        }
+
+        machine handle_invalid_word(
+            bytes: @[u8],
+            input_offset: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires bytes.length >= 4u64 && input_offset <= bytes.length - 4u64
+            requires written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition transcode_mode {
+                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                |encoding_domains|::TranscodeMode::Lossy ->
+                    emit_scalar(
+                        bytes,
+                        input_offset + 4u64,
+                        is_big_endian,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        true,
+                        |utf8_codec|::UNICODE_REPLACEMENT_SCALAR
+                    )
+            }
+        }
+    }
+}
+
+public machine utf32_le_to_utf8(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    utf32_ordered_to_utf8(input_bytes, false, mode, output_buffer)
+}
+
+public machine utf32_be_to_utf8(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    utf32_ordered_to_utf8(input_bytes, true, mode, output_buffer)
+}
+
+machine utf8_to_utf32_ordered(
+    input_bytes: @[u8],
+    big_endian: bool8,
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    encode_loop(input_bytes, 0u64, big_endian, mode, output_buffer, 0u64, false)
+
+    machine write_word_and_continue(
+        bytes: @[u8],
+        next_input_offset: u64,
+        is_big_endian: bool8,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8,
+        scalar_value: u32
+    ) -> |encoding_domains|::TranscodeResult
+        requires next_input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - next_input_offset
+    {
+        transition destination.length - written_length < 4u64 {
+            true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+            false -> commit_word(bytes, next_input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements, scalar_value)
+        }
+
+        machine commit_word(
+            bytes: @[u8],
+            next_input_offset: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            scalar_value: u32
+        ) -> |encoding_domains|::TranscodeResult
+            requires next_input_offset <= bytes.length && destination.length >= 4u64 && written_length <= destination.length - 4u64
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            write_u32_ordered(destination, written_length, scalar_value, is_big_endian);
+            encode_loop(bytes, next_input_offset, is_big_endian, transcode_mode, destination, written_length + 4u64, had_replacements)
+        }
+    }
+
+    machine encode_loop(
+        bytes: @[u8],
+        input_offset: u64,
+        is_big_endian: bool8,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> |encoding_domains|::TranscodeResult
+        requires input_offset <= bytes.length && written_length <= destination.length
+        reaches none
+        terminates by bytes.length - input_offset
+    {
+        transition input_offset == bytes.length {
+            true -> |encoding_domains|::TranscodeResult::Ok {
+                    written_length: written_length,
+                    had_replacements: had_replacements
+                },
+            false -> step_encode(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements)
+        }
+
+        machine step_encode(
+            bytes: @[u8],
+            input_offset: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let decoded: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(bytes, input_offset);
+            transition decoded {
+                |utf8_codec|::DecodeScalarResult::Ok { scalar_value, byte_length } ->
+                    advance_valid(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements, scalar_value, byte_length),
+                |utf8_codec|::DecodeScalarResult::EndOfInput ->
+                    |encoding_domains|::TranscodeResult::Ok {
+                        written_length: written_length,
+                        had_replacements: had_replacements
+                    },
+                |utf8_codec|::DecodeScalarResult::InvalidSequence { byte_length } ->
+                    advance_invalid(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, byte_length)
+            }
+        }
+
+        machine advance_valid(
+            bytes: @[u8],
+            input_offset: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            scalar_value: u32,
+            byte_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition byte_length > 0u64 && byte_length <= bytes.length - input_offset {
+                true ->
+                    write_word_and_continue(
+                        bytes,
+                        input_offset + byte_length,
+                        is_big_endian,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        had_replacements,
+                        scalar_value
+                    ),
+                false -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset }
+            }
+        }
+
+        machine advance_invalid(
+            bytes: @[u8],
+            input_offset: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            byte_length: u64
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let step: u64 = match byte_length > 0u64 && byte_length <= bytes.length - input_offset {
+                true -> byte_length,
+                false -> 1u64
+            };
+            transition transcode_mode {
+                |encoding_domains|::TranscodeMode::Strict -> |encoding_domains|::TranscodeResult::InvalidInput { byte_offset: input_offset },
+                |encoding_domains|::TranscodeMode::Lossy ->
+                    write_word_and_continue(
+                        bytes,
+                        input_offset + step,
+                        is_big_endian,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        true,
+                        |utf8_codec|::UNICODE_REPLACEMENT_SCALAR
+                    )
+            }
+        }
+    }
+}
+
+public machine utf8_to_utf32_le(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    utf8_to_utf32_ordered(input_bytes, false, mode, output_buffer)
+}
+
+public machine utf8_to_utf32_be(
+    input_bytes: @[u8],
+    mode: |encoding_domains|::TranscodeMode,
+    output_buffer: @mutable [u8]
+) -> |encoding_domains|::TranscodeResult
+    reaches none
+{
+    utf8_to_utf32_ordered(input_bytes, true, mode, output_buffer)
+}

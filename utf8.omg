@@ -1,0 +1,476 @@
+// Layer 1: Zero-allocation UTF-8 boundary inspection, strict scalar decoding,
+// and caller-buffered scalar encoding.
+use integer.omg as integer_format;
+
+public const UNICODE_REPLACEMENT_SCALAR: u32 = 0xFFFDu32;
+public const UNICODE_MAXIMUM_SCALAR: u32 = 0x10FFFFu32;
+
+public data DecodeScalarResult [copy] {
+    case Ok(scalar_value: u32, byte_length: u64);
+    case EndOfInput;
+    case InvalidSequence(byte_length: u64);
+}
+
+public data EncodeScalarResult [copy] {
+    case Ok(length: u64);
+    case BufferTooSmall;
+    case InvalidScalar;
+}
+
+public machine is_valid_unicode_scalar(
+    scalar_value: u32
+) -> bool8
+    reaches none
+{
+    scalar_value <= UNICODE_MAXIMUM_SCALAR && (scalar_value < 0xD800u32 || scalar_value > 0xDFFFu32)
+}
+
+public machine utf8_encoded_length(
+    scalar_value: u32
+) -> u64
+    reaches none
+    ensures result <= 4u64
+{
+    let length: u64 = match {
+        !is_valid_unicode_scalar(scalar_value) -> 0u64,
+        scalar_value <= 0x7Fu32 -> 1u64,
+        scalar_value <= 0x7FFu32 -> 2u64,
+        scalar_value <= 0xFFFFu32 -> 3u64,
+        _ -> 4u64
+    };
+    length
+}
+
+public machine utf8_sequence_length(
+    lead_byte: u8
+) -> u64
+    reaches none
+    ensures result <= 4u64
+{
+    let length: u64 = match {
+        lead_byte <= 0x7Fu8 -> 1u64,
+        lead_byte >= 0xC2u8 && lead_byte <= 0xDFu8 -> 2u64,
+        lead_byte >= 0xE0u8 && lead_byte <= 0xEFu8 -> 3u64,
+        lead_byte >= 0xF0u8 && lead_byte <= 0xF4u8 -> 4u64,
+        _ -> 0u64
+    };
+    length
+}
+
+machine is_continuation_byte(
+    byte_value: u8
+) -> bool8
+    reaches none
+{
+    (byte_value & 0xC0u8) == 0x80u8
+}
+
+public machine is_utf8_char_boundary(
+    input_bytes: @[u8],
+    byte_index: u64
+) -> bool8
+    reaches none
+{
+    transition {
+        byte_index == 0u64 || byte_index == input_bytes.length -> true,
+        byte_index > input_bytes.length -> false,
+        _ -> (input_bytes[byte_index] & 0xC0u8) != 0x80u8
+    }
+}
+
+public machine floor_utf8_boundary(
+    input_bytes: @[u8],
+    byte_index: u64
+) -> u64
+    reaches none
+    ensures result <= input_bytes.length
+{
+    let clamped_index: u64 = match byte_index <= input_bytes.length {
+        true -> byte_index,
+        false -> input_bytes.length
+    };
+    walk_to_boundary(input_bytes, clamped_index)
+
+    machine walk_to_boundary(
+        bytes: @[u8],
+        candidate_index: u64
+    ) -> u64
+        requires candidate_index <= bytes.length
+        reaches none
+        ensures result <= bytes.length
+        terminates by candidate_index
+    {
+        transition {
+            candidate_index == 0u64 || candidate_index == bytes.length -> candidate_index,
+            (bytes[candidate_index] & 0xC0u8) != 0x80u8 -> candidate_index,
+            _ -> walk_to_boundary(bytes, candidate_index - 1u64)
+        }
+    }
+}
+
+public machine prev_utf8_boundary(
+    input_bytes: @[u8],
+    byte_index: u64
+) -> u64
+    reaches none
+    ensures result <= input_bytes.length
+{
+    let clamped_index: u64 = match byte_index <= input_bytes.length {
+        true -> byte_index,
+        false -> input_bytes.length
+    };
+    transition clamped_index == 0u64 {
+        true -> 0u64,
+        false -> floor_utf8_boundary(input_bytes, clamped_index - 1u64)
+    }
+}
+
+public machine decode_utf8_scalar(
+    input_bytes: @[u8],
+    byte_offset: u64
+) -> DecodeScalarResult
+    reaches none
+{
+    transition byte_offset >= input_bytes.length {
+        true -> DecodeScalarResult::EndOfInput,
+        false -> decode_lead(input_bytes, byte_offset)
+    }
+
+    machine decode_lead(
+        bytes: @[u8],
+        offset: u64
+    ) -> DecodeScalarResult
+        requires offset < bytes.length
+        reaches none
+    {
+        let first_byte: u8 = bytes[offset];
+        transition {
+            first_byte <= 0x7Fu8 -> DecodeScalarResult::Ok { scalar_value: first_byte as u32, byte_length: 1u64 },
+            first_byte >= 0xC2u8 && first_byte <= 0xDFu8 -> decode_two_byte(bytes, offset, first_byte),
+            first_byte >= 0xE0u8 && first_byte <= 0xEFu8 -> decode_three_byte(bytes, offset, first_byte),
+            first_byte >= 0xF0u8 && first_byte <= 0xF4u8 -> decode_four_byte(bytes, offset, first_byte),
+            _ -> DecodeScalarResult::InvalidSequence { byte_length: 1u64 }
+        }
+    }
+
+    machine decode_two_byte(
+        bytes: @[u8],
+        offset: u64,
+        first_byte: u8
+    ) -> DecodeScalarResult
+        requires offset < bytes.length && first_byte >= 0xC2u8 && first_byte <= 0xDFu8
+        reaches none
+    {
+        let outcome: DecodeScalarResult = match bytes.length - offset < 2u64 {
+            true -> DecodeScalarResult::InvalidSequence { byte_length: 1u64 },
+            false -> {
+                let second_byte: u8 = bytes[offset + 1u64];
+                match is_continuation_byte(second_byte) {
+                    true ->
+                        DecodeScalarResult::Ok {
+                            scalar_value: (((first_byte & 0x1Fu8) as u32) << 6u32) | ((second_byte & 0x3Fu8) as u32),
+                            byte_length: 2u64
+                        },
+                    false -> DecodeScalarResult::InvalidSequence { byte_length: 1u64 }
+                }
+            }
+        };
+        outcome
+    }
+
+    machine decode_three_byte(
+        bytes: @[u8],
+        offset: u64,
+        first_byte: u8
+    ) -> DecodeScalarResult
+        requires offset < bytes.length && first_byte >= 0xE0u8 && first_byte <= 0xEFu8
+        reaches none
+    {
+        transition bytes.length - offset < 2u64 {
+            true -> DecodeScalarResult::InvalidSequence { byte_length: 1u64 },
+            false -> check_three_second(bytes, offset, first_byte, bytes[offset + 1u64])
+        }
+
+        machine check_three_second(
+            bytes: @[u8],
+            offset: u64,
+            first_byte: u8,
+            second_byte: u8
+        ) -> DecodeScalarResult
+            requires offset < bytes.length && bytes.length - offset >= 2u64
+            requires first_byte >= 0xE0u8 && first_byte <= 0xEFu8
+            reaches none
+        {
+            let second_valid: bool8 = match {
+                first_byte == 0xE0u8 -> second_byte >= 0xA0u8 && second_byte <= 0xBFu8,
+                first_byte == 0xEDu8 -> second_byte >= 0x80u8 && second_byte <= 0x9Fu8,
+                _ -> is_continuation_byte(second_byte)
+            };
+            transition !second_valid {
+                true -> DecodeScalarResult::InvalidSequence { byte_length: 1u64 },
+                false -> check_three_third(bytes, offset, first_byte, second_byte)
+            }
+        }
+
+        machine check_three_third(
+            bytes: @[u8],
+            offset: u64,
+            first_byte: u8,
+            second_byte: u8
+        ) -> DecodeScalarResult
+            requires offset < bytes.length && bytes.length - offset >= 2u64
+            reaches none
+        {
+            let outcome: DecodeScalarResult = match bytes.length - offset < 3u64 {
+                true -> DecodeScalarResult::InvalidSequence { byte_length: 2u64 },
+                false -> {
+                    let third_byte: u8 = bytes[offset + 2u64];
+                    match is_continuation_byte(third_byte) {
+                        true ->
+                            DecodeScalarResult::Ok {
+                                scalar_value: (((first_byte & 0x0Fu8) as u32) << 12u32) | (((second_byte & 0x3Fu8) as u32) << 6u32) | ((third_byte & 0x3Fu8) as u32),
+                                byte_length: 3u64
+                            },
+                        false -> DecodeScalarResult::InvalidSequence { byte_length: 2u64 }
+                    }
+                }
+            };
+            outcome
+        }
+    }
+
+    machine decode_four_byte(
+        bytes: @[u8],
+        offset: u64,
+        first_byte: u8
+    ) -> DecodeScalarResult
+        requires offset < bytes.length && first_byte >= 0xF0u8 && first_byte <= 0xF4u8
+        reaches none
+    {
+        transition bytes.length - offset < 2u64 {
+            true -> DecodeScalarResult::InvalidSequence { byte_length: 1u64 },
+            false -> check_four_second(bytes, offset, first_byte, bytes[offset + 1u64])
+        }
+
+        machine check_four_second(
+            bytes: @[u8],
+            offset: u64,
+            first_byte: u8,
+            second_byte: u8
+        ) -> DecodeScalarResult
+            requires offset < bytes.length && bytes.length - offset >= 2u64
+            requires first_byte >= 0xF0u8 && first_byte <= 0xF4u8
+            reaches none
+        {
+            let second_valid: bool8 = match {
+                first_byte == 0xF0u8 -> second_byte >= 0x90u8 && second_byte <= 0xBFu8,
+                first_byte == 0xF4u8 -> second_byte >= 0x80u8 && second_byte <= 0x8Fu8,
+                _ -> is_continuation_byte(second_byte)
+            };
+            transition !second_valid {
+                true -> DecodeScalarResult::InvalidSequence { byte_length: 1u64 },
+                false -> check_four_third(bytes, offset, first_byte, second_byte)
+            }
+        }
+
+        machine check_four_third(
+            bytes: @[u8],
+            offset: u64,
+            first_byte: u8,
+            second_byte: u8
+        ) -> DecodeScalarResult
+            requires offset < bytes.length && bytes.length - offset >= 2u64
+            reaches none
+        {
+            transition bytes.length - offset < 3u64 {
+                true -> DecodeScalarResult::InvalidSequence { byte_length: 2u64 },
+                false -> check_four_third_byte(bytes, offset, first_byte, second_byte, bytes[offset + 2u64])
+            }
+        }
+
+        machine check_four_third_byte(
+            bytes: @[u8],
+            offset: u64,
+            first_byte: u8,
+            second_byte: u8,
+            third_byte: u8
+        ) -> DecodeScalarResult
+            requires offset < bytes.length && bytes.length - offset >= 3u64
+            reaches none
+        {
+            let third_is_continuation: bool8 = is_continuation_byte(third_byte);
+            transition !third_is_continuation {
+                true -> DecodeScalarResult::InvalidSequence { byte_length: 2u64 },
+                false -> check_four_fourth(bytes, offset, first_byte, second_byte, third_byte)
+            }
+        }
+
+        machine check_four_fourth(
+            bytes: @[u8],
+            offset: u64,
+            first_byte: u8,
+            second_byte: u8,
+            third_byte: u8
+        ) -> DecodeScalarResult
+            requires offset < bytes.length && bytes.length - offset >= 3u64
+            reaches none
+        {
+            let outcome: DecodeScalarResult = match bytes.length - offset < 4u64 {
+                true -> DecodeScalarResult::InvalidSequence { byte_length: 3u64 },
+                false -> {
+                    let fourth_byte: u8 = bytes[offset + 3u64];
+                    match is_continuation_byte(fourth_byte) {
+                        true ->
+                            DecodeScalarResult::Ok {
+                                scalar_value: (((first_byte & 0x07u8) as u32) << 18u32) | (((second_byte & 0x3Fu8) as u32) << 12u32) | (((third_byte & 0x3Fu8) as u32) << 6u32) | ((fourth_byte & 0x3Fu8) as u32),
+                                byte_length: 4u64
+                            },
+                        false -> DecodeScalarResult::InvalidSequence { byte_length: 3u64 }
+                    }
+                }
+            };
+            outcome
+        }
+    }
+}
+
+public machine encode_utf8_scalar(
+    scalar_value: u32,
+    output_buffer: @mutable [u8]
+) -> EncodeScalarResult
+    reaches none
+{
+    let needed_length: u64 = utf8_encoded_length(scalar_value);
+    let outcome: EncodeScalarResult = match {
+        needed_length == 0u64 -> EncodeScalarResult::InvalidScalar,
+        output_buffer.length < needed_length -> EncodeScalarResult::BufferTooSmall,
+        needed_length == 1u64 -> {
+            output_buffer[0u64] = (scalar_value & 0x7Fu32) as u8;
+            EncodeScalarResult::Ok { length: 1u64 }
+        },
+        needed_length == 2u64 -> {
+            output_buffer[0u64] = (0xC0u32 | ((scalar_value >> 6u32) & 0x1Fu32)) as u8;
+            output_buffer[1u64] = (0x80u32 | (scalar_value & 0x3Fu32)) as u8;
+            EncodeScalarResult::Ok { length: 2u64 }
+        },
+        needed_length == 3u64 -> {
+            output_buffer[0u64] = (0xE0u32 | ((scalar_value >> 12u32) & 0x0Fu32)) as u8;
+            output_buffer[1u64] = (0x80u32 | ((scalar_value >> 6u32) & 0x3Fu32)) as u8;
+            output_buffer[2u64] = (0x80u32 | (scalar_value & 0x3Fu32)) as u8;
+            EncodeScalarResult::Ok { length: 3u64 }
+        },
+        _ -> {
+            output_buffer[0u64] = (0xF0u32 | ((scalar_value >> 18u32) & 0x07u32)) as u8;
+            output_buffer[1u64] = (0x80u32 | ((scalar_value >> 12u32) & 0x3Fu32)) as u8;
+            output_buffer[2u64] = (0x80u32 | ((scalar_value >> 6u32) & 0x3Fu32)) as u8;
+            output_buffer[3u64] = (0x80u32 | (scalar_value & 0x3Fu32)) as u8;
+            EncodeScalarResult::Ok { length: 4u64 }
+        }
+    };
+    outcome
+}
+
+public machine format_utf8_scalar(
+    scalar_value: u32,
+    output_buffer: @mutable [u8]
+) -> |integer_format|::FormatResult
+    requires is_valid_unicode_scalar(scalar_value)
+    reaches none
+{
+    let outcome: EncodeScalarResult = encode_utf8_scalar(scalar_value, output_buffer);
+    transition outcome {
+        EncodeScalarResult::Ok { length } -> |integer_format|::FormatResult::Ok { length: length },
+        EncodeScalarResult::BufferTooSmall -> |integer_format|::FormatResult::BufferTooSmall,
+        EncodeScalarResult::InvalidScalar -> |integer_format|::FormatResult::BufferTooSmall
+    }
+}
+
+public machine validate_utf8(
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    scan_utf8(input_bytes, 0u64)
+
+    machine scan_utf8(
+        bytes: @[u8],
+        byte_offset: u64
+    ) -> bool8
+        requires byte_offset <= bytes.length
+        reaches none
+        terminates by bytes.length - byte_offset
+    {
+        transition byte_offset < bytes.length {
+            true -> step_utf8(bytes, byte_offset),
+            false -> true
+        }
+
+        machine step_utf8(
+            bytes: @[u8],
+            byte_offset: u64
+        ) -> bool8
+            requires byte_offset < bytes.length
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            let decoded: DecodeScalarResult = decode_utf8_scalar(bytes, byte_offset);
+            let step_length: u64 = match decoded {
+                DecodeScalarResult::Ok { byte_length,.. } -> byte_length,
+                DecodeScalarResult::EndOfInput -> 0u64,
+                DecodeScalarResult::InvalidSequence { .. } -> 0u64
+            };
+            transition step_length > 0u64 && step_length <= bytes.length - byte_offset {
+                true -> scan_utf8(bytes, byte_offset + step_length),
+                false -> false
+            }
+        }
+    }
+}
+
+public machine count_utf8_scalars(
+    input_bytes: @[u8]
+) -> u64
+    reaches none
+    ensures result <= input_bytes.length
+{
+    count_loop(input_bytes, 0u64, 0u64)
+
+    machine count_loop(
+        bytes: @[u8],
+        byte_offset: u64,
+        scalar_count: u64
+    ) -> u64
+        requires byte_offset <= bytes.length && scalar_count <= byte_offset
+        reaches none
+        ensures result <= bytes.length
+        terminates by bytes.length - byte_offset
+    {
+        transition byte_offset < bytes.length {
+            true -> count_step(bytes, byte_offset, scalar_count),
+            false -> scalar_count
+        }
+
+        machine count_step(
+            bytes: @[u8],
+            byte_offset: u64,
+            scalar_count: u64
+        ) -> u64
+            requires byte_offset < bytes.length && scalar_count <= byte_offset
+            reaches none
+            ensures result <= bytes.length
+            terminates by bytes.length - byte_offset
+        {
+            let decoded: DecodeScalarResult = decode_utf8_scalar(bytes, byte_offset);
+            let step_bytes: u64 = match decoded {
+                DecodeScalarResult::Ok { byte_length,.. } -> byte_length,
+                DecodeScalarResult::EndOfInput -> 1u64,
+                DecodeScalarResult::InvalidSequence { byte_length } -> byte_length
+            };
+            let advance: u64 = match step_bytes > 0u64 && step_bytes <= bytes.length - byte_offset {
+                true -> step_bytes,
+                false -> 1u64
+            };
+            count_loop(bytes, byte_offset + advance, scalar_count + 1u64)
+        }
+    }
+}

@@ -1,0 +1,201 @@
+// Layer 1: Zero-allocation, zero-table ASCII byte classification, case folding,
+// and lifetime-preserving whitespace trimming.
+
+public machine is_ascii_digit(
+    byte_value: u8
+) -> bool8
+    reaches none
+{
+    byte_value >= 48u8 && byte_value <= 57u8
+}
+
+public machine is_ascii_hex_digit(
+    byte_value: u8
+) -> bool8
+    reaches none
+{
+    (byte_value >= 48u8 && byte_value <= 57u8) || (byte_value >= 65u8 && byte_value <= 70u8) || (byte_value >= 97u8 && byte_value <= 102u8)
+}
+
+public machine is_ascii_alpha(
+    byte_value: u8
+) -> bool8
+    reaches none
+{
+    (byte_value >= 65u8 && byte_value <= 90u8) || (byte_value >= 97u8 && byte_value <= 122u8)
+}
+
+public machine is_ascii_alphanumeric(
+    byte_value: u8
+) -> bool8
+    reaches none
+{
+    is_ascii_alpha(byte_value) || is_ascii_digit(byte_value)
+}
+
+public machine is_ascii_whitespace(
+    byte_value: u8
+) -> bool8
+    reaches none
+{
+    byte_value == 32u8 || (byte_value >= 9u8 && byte_value <= 13u8)
+}
+
+public machine to_ascii_lower(
+    byte_value: u8
+) -> u8
+    reaches none
+{
+    let lowered: u8 = match byte_value >= 65u8 && byte_value <= 90u8 {
+        true -> byte_value + 32u8,
+        false -> byte_value
+    };
+    lowered
+}
+
+public machine to_ascii_upper(
+    byte_value: u8
+) -> u8
+    reaches none
+{
+    let uppered: u8 = match byte_value >= 97u8 && byte_value <= 122u8 {
+        true -> byte_value - 32u8,
+        false -> byte_value
+    };
+    uppered
+}
+
+public machine ascii_equal_ignore_case(
+    left_bytes: @[u8],
+    right_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    transition left_bytes.length != right_bytes.length {
+        true -> false,
+        false -> compare_from(left_bytes, right_bytes, 0u64)
+    }
+
+    machine compare_from(
+        left_slice: @[u8],
+        right_slice: @[u8],
+        byte_index: u64
+    ) -> bool8
+        requires left_slice.length == right_slice.length && byte_index <= left_slice.length
+        reaches none
+        terminates by left_slice.length - byte_index
+    {
+        transition byte_index < left_slice.length {
+            true -> compare_step(left_slice, right_slice, byte_index),
+            false -> true
+        }
+
+        machine compare_step(
+            left_slice: @[u8],
+            right_slice: @[u8],
+            byte_index: u64
+        ) -> bool8
+            requires left_slice.length == right_slice.length && byte_index < left_slice.length
+            reaches none
+            terminates by left_slice.length - byte_index
+        {
+            let matched: bool8 = to_ascii_lower(left_slice[byte_index]) == to_ascii_lower(right_slice[byte_index]);
+            transition matched {
+                true -> compare_from(left_slice, right_slice, byte_index + 1u64),
+                false -> false
+            }
+        }
+    }
+}
+
+public machine trim_ascii_start<'backing>(
+    input_bytes: @'backing [u8]
+) -> @'backing [u8]
+    reaches none
+    ensures result.length <= input_bytes.length
+{
+    let start_offset: u64 = find_first_non_whitespace(input_bytes, 0u64);
+    @input_bytes[start_offset..input_bytes.length]
+
+    machine find_first_non_whitespace(
+        bytes: @[u8],
+        byte_index: u64
+    ) -> u64
+        requires byte_index <= bytes.length
+        reaches none
+        ensures result <= bytes.length
+        terminates by bytes.length - byte_index
+    {
+        transition byte_index < bytes.length {
+            true -> check_leading_byte(bytes, byte_index),
+            false -> byte_index
+        }
+
+        machine check_leading_byte(
+            bytes: @[u8],
+            byte_index: u64
+        ) -> u64
+            requires byte_index < bytes.length
+            reaches none
+            ensures result <= bytes.length
+            terminates by bytes.length - byte_index
+        {
+            let is_space: bool8 = is_ascii_whitespace(bytes[byte_index]);
+            transition is_space {
+                true -> find_first_non_whitespace(bytes, byte_index + 1u64),
+                false -> byte_index
+            }
+        }
+    }
+}
+
+public machine trim_ascii_end<'backing>(
+    input_bytes: @'backing [u8]
+) -> @'backing [u8]
+    reaches none
+    ensures result.length <= input_bytes.length
+{
+    let end_offset: u64 = find_trimmed_end(input_bytes, input_bytes.length);
+    @input_bytes[0u64..end_offset]
+
+    machine find_trimmed_end(
+        bytes: @[u8],
+        end_index: u64
+    ) -> u64
+        requires end_index <= bytes.length
+        reaches none
+        ensures result <= bytes.length
+        terminates by end_index
+    {
+        transition end_index > 0u64 {
+            true -> check_trailing_byte(bytes, end_index),
+            false -> 0u64
+        }
+
+        machine check_trailing_byte(
+            bytes: @[u8],
+            end_index: u64
+        ) -> u64
+            requires end_index > 0u64 && end_index <= bytes.length
+            reaches none
+            ensures result <= bytes.length
+            terminates by end_index
+        {
+            let is_space: bool8 = is_ascii_whitespace(bytes[end_index - 1u64]);
+            transition is_space {
+                true -> find_trimmed_end(bytes, end_index - 1u64),
+                false -> end_index
+            }
+        }
+    }
+}
+
+public machine trim_ascii<'backing>(
+    input_bytes: @'backing [u8]
+) -> @'backing [u8]
+    reaches none
+    ensures result.length <= input_bytes.length
+{
+    let without_leading: @'backing [u8] = trim_ascii_start(input_bytes);
+    trim_ascii_end(without_leading)
+}

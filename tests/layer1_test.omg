@@ -1,0 +1,407 @@
+// Comprehensive tests for Layer 1: ascii, search, integer, writer, and utf8.
+use {omega}/language/core/collections/slice.omg as slice_ops;
+use ascii.omg as ascii_ops;
+use integer.omg as integer_ops;
+use search.omg as search_ops;
+use utf8.omg as utf8_ops;
+use writer.omg as writer_ops;
+
+public trait Layer1Tests {
+    machine run()
+        crashes? Trap;
+}
+
+machine require_true(
+    condition: bool8
+)
+    crashes? Trap
+    ensures condition
+{
+    transition condition {
+        true -> {},
+        false -> crash_trap()
+    }
+
+    machine crash_trap()
+        crashes? Trap
+        ensures false
+    {
+        crash Trap;
+    }
+}
+
+public machine test_ascii_operations()
+    satisfies Layer1Tests::run
+    crashes? Trap
+{
+    // Digits, hex digits, alpha, alphanumeric, whitespace
+    require_true(|ascii_ops|::is_ascii_digit(48u8));
+    require_true(|ascii_ops|::is_ascii_digit(57u8));
+    require_true(!|ascii_ops|::is_ascii_digit(47u8));
+    require_true(!|ascii_ops|::is_ascii_digit(58u8));
+
+    require_true(|ascii_ops|::is_ascii_hex_digit(48u8));
+    require_true(|ascii_ops|::is_ascii_hex_digit(65u8));
+    require_true(|ascii_ops|::is_ascii_hex_digit(70u8));
+    require_true(|ascii_ops|::is_ascii_hex_digit(97u8));
+    require_true(|ascii_ops|::is_ascii_hex_digit(102u8));
+    require_true(!|ascii_ops|::is_ascii_hex_digit(71u8));
+    require_true(!|ascii_ops|::is_ascii_hex_digit(103u8));
+
+    require_true(|ascii_ops|::is_ascii_alpha(65u8));
+    require_true(|ascii_ops|::is_ascii_alpha(90u8));
+    require_true(|ascii_ops|::is_ascii_alpha(97u8));
+    require_true(|ascii_ops|::is_ascii_alpha(122u8));
+    require_true(!|ascii_ops|::is_ascii_alpha(64u8));
+    require_true(!|ascii_ops|::is_ascii_alpha(91u8));
+    require_true(!|ascii_ops|::is_ascii_alpha(123u8));
+
+    require_true(|ascii_ops|::is_ascii_alphanumeric(53u8));
+    require_true(|ascii_ops|::is_ascii_alphanumeric(90u8));
+    require_true(!|ascii_ops|::is_ascii_alphanumeric(95u8));
+
+    require_true(|ascii_ops|::is_ascii_whitespace(32u8));
+    require_true(|ascii_ops|::is_ascii_whitespace(9u8));
+    require_true(|ascii_ops|::is_ascii_whitespace(10u8));
+    require_true(|ascii_ops|::is_ascii_whitespace(11u8));
+    require_true(|ascii_ops|::is_ascii_whitespace(12u8));
+    require_true(|ascii_ops|::is_ascii_whitespace(13u8));
+    require_true(!|ascii_ops|::is_ascii_whitespace(0u8));
+    require_true(!|ascii_ops|::is_ascii_whitespace(65u8));
+
+    // Case conversion
+    require_true(|ascii_ops|::to_ascii_lower(65u8) == 97u8);
+    require_true(|ascii_ops|::to_ascii_lower(90u8) == 122u8);
+    require_true(|ascii_ops|::to_ascii_lower(97u8) == 97u8);
+    require_true(|ascii_ops|::to_ascii_lower(48u8) == 48u8);
+    require_true(|ascii_ops|::to_ascii_upper(97u8) == 65u8);
+    require_true(|ascii_ops|::to_ascii_upper(122u8) == 90u8);
+    require_true(|ascii_ops|::to_ascii_upper(65u8) == 65u8);
+    require_true(|ascii_ops|::to_ascii_upper(33u8) == 33u8);
+
+    // Case-insensitive comparison
+    let left_mixed: [u8; 10] = "Cathedral!";
+    let right_mixed: [u8; 10] = "cAtHeDrAl!";
+    let wrong_text: [u8; 10] = "CathedraX!";
+    let shorter_text: [u8; 9] = "Cathedral";
+    require_true(|ascii_ops|::ascii_equal_ignore_case(@left_mixed[..], @right_mixed[..]));
+    require_true(!|ascii_ops|::ascii_equal_ignore_case(@left_mixed[..], @wrong_text[..]));
+    require_true(!|ascii_ops|::ascii_equal_ignore_case(@left_mixed[..], @shorter_text[..]));
+    require_true(|ascii_ops|::ascii_equal_ignore_case(@left_mixed[0u64..0u64], @right_mixed[0u64..0u64]));
+
+    // Lifetime-preserving trim
+    let padded: [u8; 13] = " \t\r\nhello \n\t ";
+    let expected_start: [u8; 9] = "hello \n\t ";
+    let expected_end: [u8; 9] = " \t\r\nhello";
+    let expected_both: [u8; 5] = "hello";
+    require_true(|slice_ops|::bytes_equal(|ascii_ops|::trim_ascii_start(@padded[..]), @expected_start[..]));
+    require_true(|slice_ops|::bytes_equal(|ascii_ops|::trim_ascii_end(@padded[..]), @expected_end[..]));
+    require_true(|slice_ops|::bytes_equal(|ascii_ops|::trim_ascii(@padded[..]), @expected_both[..]));
+
+    let only_spaces: [u8; 4] = " \t\r\n";
+    require_true(|ascii_ops|::trim_ascii(@only_spaces[..]).length == 0u64);
+    require_true(|ascii_ops|::trim_ascii(@only_spaces[0u64..0u64]).length == 0u64);
+}
+
+public machine test_search_and_split()
+    satisfies Layer1Tests::run
+    crashes? Trap
+{
+    let haystack: [u8; 22] = "alpha::beta::gamma::ok";
+    let separator: [u8; 2] = "::";
+    let single_colon: [u8; 1] = ":";
+    let missing: [u8; 4] = "zeta";
+    let gamma: [u8; 5] = "gamma";
+
+    require_true(|search_ops|::find_bytes(@haystack[..], @separator[..], 0u64) == 5u64);
+    require_true(|search_ops|::find_bytes(@haystack[..], @separator[..], 6u64) == 11u64);
+    require_true(|search_ops|::find_bytes(@haystack[..], @separator[..], 12u64) == 18u64);
+    require_true(|search_ops|::find_bytes(@haystack[..], @separator[..], 19u64) == 22u64);
+    require_true(|search_ops|::find_bytes(@haystack[..], @single_colon[..], 0u64) == 5u64);
+    require_true(|search_ops|::find_bytes(@haystack[..], @gamma[..], 0u64) == 13u64);
+    require_true(|search_ops|::find_bytes(@haystack[..], @missing[..], 0u64) == 22u64);
+    require_true(|search_ops|::find_bytes(@haystack[..], @separator[0u64..0u64], 7u64) == 7u64);
+    require_true(|search_ops|::find_bytes(@haystack[0u64..0u64], @separator[..], 0u64) == 0u64);
+
+    // Larger >32-byte haystack exercises SWAR find_byte + multi-byte needle verification
+    let long_haystack: [u8; 48] = "0123456789abcdef0123456789abcdef__TARGET__suffix";
+    let target_word: [u8; 6] = "TARGET";
+    require_true(|search_ops|::find_bytes(@long_haystack[..], @target_word[..], 0u64) == 34u64);
+    require_true(|search_ops|::find_bytes(@long_haystack[..], @target_word[..], 35u64) == 48u64);
+
+    // find_last_byte
+    require_true(|search_ops|::find_last_byte(@haystack[..], 58u8) == 19u64);
+    require_true(|search_ops|::find_last_byte(@haystack[..], 97u8) == 17u64);
+    require_true(|search_ops|::find_last_byte(@haystack[..], 122u8) == 22u64);
+    require_true(|search_ops|::find_last_byte(@haystack[0u64..0u64], 58u8) == 0u64);
+
+    // split_once_byte
+    let pair: [u8; 9] = "key=value";
+    let expected_key: [u8; 3] = "key";
+    let expected_value: [u8; 5] = "value";
+    require_true(
+        match |search_ops|::split_once_byte(@pair[..], 61u8) {
+            |search_ops|::SplitBytes::Found { head, tail } ->
+                |slice_ops|::bytes_equal(head, @expected_key[..]) && |slice_ops|::bytes_equal(tail, @expected_value[..]),
+            |search_ops|::SplitBytes::NotFound -> false
+        }
+    );
+    require_true(|search_ops|::split_once_byte(@pair[..], 58u8) in |search_ops|::SplitBytes::NotFound);
+
+    // split_once_bytes
+    let expected_head: [u8; 5] = "alpha";
+    let expected_tail: [u8; 15] = "beta::gamma::ok";
+    require_true(
+        match |search_ops|::split_once_bytes(@haystack[..], @separator[..]) {
+            |search_ops|::SplitBytes::Found { head, tail } ->
+                |slice_ops|::bytes_equal(head, @expected_head[..]) && |slice_ops|::bytes_equal(tail, @expected_tail[..]),
+            |search_ops|::SplitBytes::NotFound -> false
+        }
+    );
+    require_true(|search_ops|::split_once_bytes(@haystack[..], @missing[..]) in |search_ops|::SplitBytes::NotFound);
+    require_true(
+        match |search_ops|::split_once_bytes(@pair[..], @separator[0u64..0u64]) {
+            |search_ops|::SplitBytes::Found { head, tail } -> head.length == 0u64 && |slice_ops|::bytes_equal(tail, @pair[..]),
+            |search_ops|::SplitBytes::NotFound -> false
+        }
+    );
+}
+
+public machine test_integer_parse_and_format()
+    satisfies Layer1Tests::run
+    crashes? Trap
+{
+    let zero_text: [u8; 1] = "0";
+    let u64_max_text: [u8; 20] = "18446744073709551615";
+    let u64_overflow_text: [u8; 20] = "18446744073709551616";
+    let bad_digit_text: [u8; 4] = "12x4";
+    let hex_text: [u8; 8] = "DeAdBeEf";
+    let base36_text: [u8; 2] = "zz";
+
+    require_true(
+        match |integer_ops|::parse_u64(@zero_text[..]) {
+            |integer_ops|::ParseUnsignedResult::Ok { value } -> value == 0u64,
+            _ -> false
+        }
+    );
+    require_true(
+        match |integer_ops|::parse_u64(@u64_max_text[..]) {
+            |integer_ops|::ParseUnsignedResult::Ok { value } -> value == 18446744073709551615u64,
+            _ -> false
+        }
+    );
+    require_true(|integer_ops|::parse_u64(@u64_overflow_text[..]) in |integer_ops|::ParseUnsignedResult::Overflow);
+    require_true(|integer_ops|::parse_u64(@zero_text[0u64..0u64]) in |integer_ops|::ParseUnsignedResult::Empty);
+    require_true(
+        match |integer_ops|::parse_u64(@bad_digit_text[..]) {
+            |integer_ops|::ParseUnsignedResult::InvalidDigit { byte_index } -> byte_index == 2u64,
+            _ -> false
+        }
+    );
+    require_true(
+        match |integer_ops|::parse_u64_hex(@hex_text[..]) {
+            |integer_ops|::ParseUnsignedResult::Ok { value } -> value == 0xDEADBEEFu64,
+            _ -> false
+        }
+    );
+    require_true(
+        match |integer_ops|::parse_u64_radix(@base36_text[..], 36u32) {
+            |integer_ops|::ParseUnsignedResult::Ok { value } -> value == 1295u64,
+            _ -> false
+        }
+    );
+    require_true(|integer_ops|::parse_u64_radix(@zero_text[..], 1u32) in |integer_ops|::ParseUnsignedResult::InvalidRadix);
+    require_true(|integer_ops|::parse_u64_radix(@zero_text[..], 37u32) in |integer_ops|::ParseUnsignedResult::InvalidRadix);
+
+    // Signed i64 boundaries
+    let i64_max_text: [u8; 19] = "9223372036854775807";
+    let i64_max_plus_one: [u8; 19] = "9223372036854775808";
+    let i64_min_text: [u8; 20] = "-9223372036854775808";
+    let i64_min_minus_one: [u8; 20] = "-9223372036854775809";
+    let positive_plus: [u8; 4] = "+420";
+    let bare_minus: [u8; 1] = "-";
+
+    require_true(
+        match |integer_ops|::parse_i64(@i64_max_text[..]) {
+            |integer_ops|::ParseSignedResult::Ok { value } -> value == 9223372036854775807i64,
+            _ -> false
+        }
+    );
+    require_true(|integer_ops|::parse_i64(@i64_max_plus_one[..]) in |integer_ops|::ParseSignedResult::Overflow);
+    require_true(
+        match |integer_ops|::parse_i64(@i64_min_text[..]) {
+            |integer_ops|::ParseSignedResult::Ok { value } -> value == (-9223372036854775807i64) - 1i64,
+            _ -> false
+        }
+    );
+    require_true(|integer_ops|::parse_i64(@i64_min_minus_one[..]) in |integer_ops|::ParseSignedResult::Overflow);
+    require_true(
+        match |integer_ops|::parse_i64(@positive_plus[..]) {
+            |integer_ops|::ParseSignedResult::Ok { value } -> value == 420i64,
+            _ -> false
+        }
+    );
+    require_true(|integer_ops|::parse_i64(@bare_minus[..]) in |integer_ops|::ParseSignedResult::Empty);
+    require_true(|integer_ops|::parse_i64(@bare_minus[0u64..0u64]) in |integer_ops|::ParseSignedResult::Empty);
+
+    // Formatting and BufferTooSmall
+    mutable output: [u8; 32];
+    require_true(
+        match |integer_ops|::format_u64(18446744073709551615u64, @mutable output[..]) {
+            |integer_ops|::FormatResult::Ok { length } -> length == 20u64 && |slice_ops|::bytes_equal(@output[0u64..20u64], @u64_max_text[..]),
+            |integer_ops|::FormatResult::BufferTooSmall -> false
+        }
+    );
+    require_true(|integer_ops|::format_u64(18446744073709551615u64, @mutable output[0u64..19u64]) in |integer_ops|::FormatResult::BufferTooSmall);
+
+    require_true(
+        match |integer_ops|::format_i64((-9223372036854775807i64) - 1i64, @mutable output[..]) {
+            |integer_ops|::FormatResult::Ok { length } -> length == 20u64 && |slice_ops|::bytes_equal(@output[0u64..20u64], @i64_min_text[..]),
+            |integer_ops|::FormatResult::BufferTooSmall -> false
+        }
+    );
+    require_true(|integer_ops|::format_i64(-100i64, @mutable output[0u64..3u64]) in |integer_ops|::FormatResult::BufferTooSmall);
+
+    let expected_hex_lower: [u8; 4] = "cafe";
+    let expected_hex_padded: [u8; 8] = "0000CAFE";
+    require_true(
+        match |integer_ops|::format_u64_hex(0xCAFEu64, false, @mutable output[..]) {
+            |integer_ops|::FormatResult::Ok { length } -> length == 4u64 && |slice_ops|::bytes_equal(@output[0u64..4u64], @expected_hex_lower[..]),
+            |integer_ops|::FormatResult::BufferTooSmall -> false
+        }
+    );
+    require_true(
+        match |integer_ops|::format_u64_hex_padded(0xCAFEu64, 8u64, true, @mutable output[..]) {
+            |integer_ops|::FormatResult::Ok { length } -> length == 8u64 && |slice_ops|::bytes_equal(@output[0u64..8u64], @expected_hex_padded[..]),
+            |integer_ops|::FormatResult::BufferTooSmall -> false
+        }
+    );
+    require_true(|integer_ops|::format_u64_hex_padded(0xCAFEu64, 8u64, true, @mutable output[0u64..7u64]) in |integer_ops|::FormatResult::BufferTooSmall);
+}
+
+public machine test_writer_cursor()
+    satisfies Layer1Tests::run
+    crashes? Trap
+{
+    mutable output: [u8; 32];
+    mutable cursor: |writer_ops|::BufferCursor = |writer_ops|::cursor_new();
+
+    let prefix: [u8; 3] = "id=";
+    let sep: [u8; 5] = ",val=";
+    let hex_tag: [u8; 4] = ",0x=";
+    let expected: [u8; 25] = "id=42,val=-7,0x=00ff:DEAD";
+
+    require_true(|writer_ops|::write_bytes(@mutable output[..], @mutable cursor, @prefix[..]));
+    require_true(|writer_ops|::write_u64(@mutable output[..], @mutable cursor, 42u64));
+    require_true(|writer_ops|::write_bytes(@mutable output[..], @mutable cursor, @sep[..]));
+    require_true(|writer_ops|::write_i64(@mutable output[..], @mutable cursor, -7i64));
+    require_true(|writer_ops|::write_bytes(@mutable output[..], @mutable cursor, @hex_tag[..]));
+    require_true(|writer_ops|::write_hex_padded(@mutable output[..], @mutable cursor, 255u64, 4u64, false));
+    require_true(|writer_ops|::write_byte(@mutable output[..], @mutable cursor, 58u8));
+    require_true(|writer_ops|::write_hex(@mutable output[..], @mutable cursor, 0xDEADu64, true));
+    require_true(!cursor.overflowed && cursor.length == 25u64);
+    require_true(|slice_ops|::bytes_equal(|writer_ops|::cursor_written(@output[..], cursor), @expected[..]));
+
+    // Overflow must set sticky overflowed flag without corrupting prior bytes
+    let too_long: [u8; 10] = "0123456789";
+    require_true(!|writer_ops|::write_bytes(@mutable output[..], @mutable cursor, @too_long[..]));
+    require_true(cursor.overflowed && cursor.length == 25u64);
+    // Subsequent small write must stay sticky-false
+    require_true(!|writer_ops|::write_byte(@mutable output[..], @mutable cursor, 33u8));
+    require_true(cursor.length == 25u64);
+    require_true(|slice_ops|::bytes_equal(|writer_ops|::cursor_written(@output[..], cursor), @expected[..]));
+}
+
+public machine test_utf8_codec_and_boundaries()
+    satisfies Layer1Tests::run
+    crashes? Trap
+{
+    // Lead-byte lengths
+    require_true(|utf8_ops|::utf8_sequence_length(0x41u8) == 1u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0xC2u8) == 2u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0xE3u8) == 3u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0xF0u8) == 4u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0x80u8) == 0u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0xC0u8) == 0u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0xC1u8) == 0u64);
+    require_true(|utf8_ops|::utf8_sequence_length(0xF5u8) == 0u64);
+
+    // Multi-width valid string: "A" (1) + U+00E9 (2) + U+20AC (3) + U+1F600 (4) = 10 bytes
+    let valid_text: [u8; 10] = [
+        0x41u8, 0xC3u8, 0xA9u8, 0xE2u8, 0x82u8, 0xACu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8
+    ];
+    require_true(|utf8_ops|::validate_utf8(@valid_text[..]));
+    require_true(|utf8_ops|::count_utf8_scalars(@valid_text[..]) == 4u64);
+    require_true(|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 0u64));
+    require_true(|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 1u64));
+    require_true(!|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 2u64));
+    require_true(|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 3u64));
+    require_true(!|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 5u64));
+    require_true(|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 6u64));
+    require_true(!|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 9u64));
+    require_true(|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 10u64));
+    require_true(!|utf8_ops|::is_utf8_char_boundary(@valid_text[..], 11u64));
+
+    require_true(|utf8_ops|::floor_utf8_boundary(@valid_text[..], 9u64) == 6u64);
+    require_true(|utf8_ops|::floor_utf8_boundary(@valid_text[..], 5u64) == 3u64);
+    require_true(|utf8_ops|::floor_utf8_boundary(@valid_text[..], 99u64) == 10u64);
+    require_true(|utf8_ops|::prev_utf8_boundary(@valid_text[..], 10u64) == 6u64);
+    require_true(|utf8_ops|::prev_utf8_boundary(@valid_text[..], 6u64) == 3u64);
+    require_true(|utf8_ops|::prev_utf8_boundary(@valid_text[..], 3u64) == 1u64);
+    require_true(|utf8_ops|::prev_utf8_boundary(@valid_text[..], 1u64) == 0u64);
+    require_true(|utf8_ops|::prev_utf8_boundary(@valid_text[..], 0u64) == 0u64);
+
+    // Decode all four widths
+    require_true(
+        match |utf8_ops|::decode_utf8_scalar(@valid_text[..], 0u64) {
+            |utf8_ops|::DecodeScalarResult::Ok { scalar_value, byte_length } -> scalar_value == 0x41u32 && byte_length == 1u64,
+            _ -> false
+        }
+    );
+    require_true(
+        match |utf8_ops|::decode_utf8_scalar(@valid_text[..], 1u64) {
+            |utf8_ops|::DecodeScalarResult::Ok { scalar_value, byte_length } -> scalar_value == 0xE9u32 && byte_length == 2u64,
+            _ -> false
+        }
+    );
+    require_true(
+        match |utf8_ops|::decode_utf8_scalar(@valid_text[..], 3u64) {
+            |utf8_ops|::DecodeScalarResult::Ok { scalar_value, byte_length } -> scalar_value == 0x20ACu32 && byte_length == 3u64,
+            _ -> false
+        }
+    );
+    require_true(
+        match |utf8_ops|::decode_utf8_scalar(@valid_text[..], 6u64) {
+            |utf8_ops|::DecodeScalarResult::Ok { scalar_value, byte_length } -> scalar_value == 0x1F600u32 && byte_length == 4u64,
+            _ -> false
+        }
+    );
+    require_true(|utf8_ops|::decode_utf8_scalar(@valid_text[..], 10u64) in |utf8_ops|::DecodeScalarResult::EndOfInput);
+
+    // Reject overlong, surrogate, >0x10FFFF, and truncated sequences
+    let overlong_2: [u8; 2] = [0xC0u8, 0xAFu8];
+    let overlong_3: [u8; 3] = [0xE0u8, 0x80u8, 0xAFu8];
+    let overlong_4: [u8; 4] = [0xF0u8, 0x80u8, 0x80u8, 0xAFu8];
+    let surrogate_ed: [u8; 3] = [0xEDu8, 0xA0u8, 0x80u8];
+    let above_max: [u8; 4] = [0xF4u8, 0x90u8, 0x80u8, 0x80u8];
+    let truncated_3: [u8; 2] = [0xE2u8, 0x82u8];
+
+    require_true(!|utf8_ops|::validate_utf8(@overlong_2[..]));
+    require_true(!|utf8_ops|::validate_utf8(@overlong_3[..]));
+    require_true(!|utf8_ops|::validate_utf8(@overlong_4[..]));
+    require_true(!|utf8_ops|::validate_utf8(@surrogate_ed[..]));
+    require_true(!|utf8_ops|::validate_utf8(@above_max[..]));
+    require_true(!|utf8_ops|::validate_utf8(@truncated_3[..]));
+
+    // Encode round-trip + invalid scalar + BufferTooSmall
+    mutable encoded: [u8; 4];
+    require_true(
+        match |utf8_ops|::encode_utf8_scalar(0x1F600u32, @mutable encoded[..]) {
+            |utf8_ops|::EncodeScalarResult::Ok { length } -> length == 4u64 && |slice_ops|::bytes_equal(@encoded[..], @valid_text[6u64..10u64]),
+            _ -> false
+        }
+    );
+    require_true(|utf8_ops|::encode_utf8_scalar(0xD800u32, @mutable encoded[..]) in |utf8_ops|::EncodeScalarResult::InvalidScalar);
+    require_true(|utf8_ops|::encode_utf8_scalar(0x110000u32, @mutable encoded[..]) in |utf8_ops|::EncodeScalarResult::InvalidScalar);
+    require_true(|utf8_ops|::encode_utf8_scalar(0x1F600u32, @mutable encoded[0u64..3u64]) in |utf8_ops|::EncodeScalarResult::BufferTooSmall);
+}

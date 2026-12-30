@@ -1,0 +1,191 @@
+// Layer 1: Zero-allocation byte-slice search and lifetime-preserving splitting.
+use {omega}/language/core/collections/slice.omg as slice_ops;
+
+public data SplitBytes<'backing> [copy] {
+    case Found(head: @'backing [u8], tail: @'backing [u8]);
+    case NotFound;
+}
+
+public machine find_bytes(
+    haystack: @[u8],
+    needle: @[u8],
+    start_offset: u64
+) -> u64
+    requires start_offset <= haystack.length
+    reaches none
+    ensures result >= start_offset && result <= haystack.length
+{
+    transition {
+        needle.length == 0u64 -> start_offset,
+        needle.length > haystack.length - start_offset -> haystack.length,
+        needle.length == 1u64 -> |slice_ops|::find_byte(haystack, needle[0u64], start_offset),
+        _ -> search_checked(haystack, needle, start_offset)
+    }
+
+    machine search_checked(
+        haystack_slice: @[u8],
+        needle_slice: @[u8],
+        start_index: u64
+    ) -> u64
+        requires start_index <= haystack_slice.length
+        requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length - start_index
+        reaches none
+        ensures result >= start_index && result <= haystack_slice.length
+    {
+        let found: u64 = search_subslice(haystack_slice, needle_slice, start_index, haystack_slice.length - needle_slice.length);
+        transition found >= start_index && found <= haystack_slice.length {
+            true -> found,
+            false -> haystack_slice.length
+        }
+    }
+
+    machine search_subslice(
+        haystack_slice: @[u8],
+        needle_slice: @[u8],
+        candidate_offset: u64,
+        last_start: u64
+    ) -> u64
+        requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+        requires last_start == haystack_slice.length - needle_slice.length
+        requires candidate_offset <= haystack_slice.length
+        reaches none
+        ensures result <= haystack_slice.length
+        terminates by haystack_slice.length - candidate_offset
+    {
+        transition candidate_offset <= last_start {
+            true -> probe_candidate(haystack_slice, needle_slice, candidate_offset, last_start),
+            false -> haystack_slice.length
+        }
+
+        machine probe_candidate(
+            haystack_slice: @[u8],
+            needle_slice: @[u8],
+            candidate_offset: u64,
+            last_start: u64
+        ) -> u64
+            requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+            requires last_start == haystack_slice.length - needle_slice.length
+            requires candidate_offset <= last_start
+            reaches none
+            ensures result <= haystack_slice.length
+            terminates by haystack_slice.length - candidate_offset
+        {
+            let first_hit: u64 = |slice_ops|::find_byte(haystack_slice, needle_slice[0u64], candidate_offset);
+            transition first_hit <= last_start {
+                true -> verify_match(haystack_slice, needle_slice, first_hit, last_start),
+                false -> haystack_slice.length
+            }
+
+            machine verify_match(
+                haystack_slice: @[u8],
+                needle_slice: @[u8],
+                match_offset: u64,
+                last_start: u64
+            ) -> u64
+                requires needle_slice.length >= 2u64 && needle_slice.length <= haystack_slice.length
+                requires last_start == haystack_slice.length - needle_slice.length
+                requires match_offset <= last_start
+                reaches none
+                ensures result <= haystack_slice.length
+                terminates by haystack_slice.length - match_offset
+            {
+                let equal: bool8 = |slice_ops|::bytes_equal(
+                    @haystack_slice[match_offset + 1u64..match_offset + needle_slice.length],
+                    @needle_slice[1u64..needle_slice.length]
+                );
+                transition equal {
+                    true -> match_offset,
+                    false -> search_subslice(haystack_slice, needle_slice, match_offset + 1u64, last_start)
+                }
+            }
+        }
+    }
+}
+
+public machine find_last_byte(
+    haystack: @[u8],
+    target_byte: u8
+) -> u64
+    reaches none
+    ensures result <= haystack.length
+{
+    scan_backward(haystack, target_byte, haystack.length)
+
+    machine scan_backward(
+        bytes: @[u8],
+        target: u8,
+        remaining_count: u64
+    ) -> u64
+        requires remaining_count <= bytes.length
+        reaches none
+        ensures result <= bytes.length
+        terminates by remaining_count
+    {
+        transition remaining_count > 0u64 {
+            true -> check_byte(bytes, target, remaining_count),
+            false -> bytes.length
+        }
+
+        machine check_byte(
+            bytes: @[u8],
+            target: u8,
+            remaining_count: u64
+        ) -> u64
+            requires remaining_count > 0u64 && remaining_count <= bytes.length
+            reaches none
+            ensures result <= bytes.length
+            terminates by remaining_count
+        {
+            let probe_index: u64 = remaining_count - 1u64;
+            transition bytes[probe_index] == target {
+                true -> probe_index,
+                false -> scan_backward(bytes, target, probe_index)
+            }
+        }
+    }
+}
+
+public machine split_once_byte<'backing>(
+    input_bytes: @'backing [u8],
+    delimiter: u8
+) -> SplitBytes<'backing>
+    reaches none
+{
+    let split_offset: u64 = |slice_ops|::find_byte(input_bytes, delimiter, 0u64);
+    transition split_offset < input_bytes.length {
+        true -> SplitBytes::Found {
+                head: @input_bytes[0u64..split_offset],
+                tail: @input_bytes[split_offset + 1u64..input_bytes.length]
+            },
+        false -> SplitBytes::NotFound
+    }
+}
+
+public machine split_once_bytes<'backing>(
+    input_bytes: @'backing [u8],
+    delimiter: @[u8]
+) -> SplitBytes<'backing>
+    reaches none
+{
+    transition delimiter.length == 0u64 {
+        true -> SplitBytes::Found { head: @input_bytes[0u64..0u64], tail: input_bytes },
+        false -> split_non_empty(input_bytes, delimiter)
+    }
+
+    machine split_non_empty<'inner>(
+        bytes: @'inner [u8],
+        separator: @[u8]
+    ) -> SplitBytes<'inner>
+        requires separator.length > 0u64
+        reaches none
+    {
+        let split_offset: u64 = find_bytes(bytes, separator, 0u64);
+        transition split_offset <= bytes.length && bytes.length - split_offset >= separator.length {
+            true -> SplitBytes::Found {
+                    head: @bytes[0u64..split_offset],
+                    tail: @bytes[split_offset + separator.length..bytes.length]
+                },
+            false -> SplitBytes::NotFound
+        }
+    }
+}
