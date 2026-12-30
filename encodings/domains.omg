@@ -62,70 +62,72 @@ public domain EncodedBytes::EucKr;
 public domain EncodedBytes::XUserDefined;
 public domain EncodedBytes::Replacement;
 
+// Stable append-only schema IDs (`#1..#44`) allow wire serialization across codecs.
+// Never reuse an ID; retire removed cases with `retired #N;` and append new encodings at `#45+`.
 public data EncodingId [copy] {
-    case Utf8;
-    case Utf16Le;
-    case Utf16Be;
-    case Utf32Le;
-    case Utf32Be;
-    case Latin1;
-    case Cp437;
-    case Ibm866;
-    case Iso8859_2;
-    case Iso8859_3;
-    case Iso8859_4;
-    case Iso8859_5;
-    case Iso8859_6;
-    case Iso8859_7;
-    case Iso8859_8;
-    case Iso8859_8I;
-    case Iso8859_10;
-    case Iso8859_13;
-    case Iso8859_14;
-    case Iso8859_15;
-    case Iso8859_16;
-    case Koi8R;
-    case Koi8U;
-    case Macintosh;
-    case Windows874;
-    case Windows1250;
-    case Windows1251;
-    case Windows1252;
-    case Windows1253;
-    case Windows1254;
-    case Windows1255;
-    case Windows1256;
-    case Windows1257;
-    case Windows1258;
-    case XMacCyrillic;
-    case ShiftJis;
-    case EucJp;
-    case Iso2022Jp;
-    case Gbk;
-    case Gb18030;
-    case Big5;
-    case EucKr;
-    case XUserDefined;
-    case Replacement;
+    # 1 case Utf8;
+    # 2 case Utf16Le;
+    # 3 case Utf16Be;
+    # 4 case Utf32Le;
+    # 5 case Utf32Be;
+    # 6 case Latin1;
+    # 7 case Cp437;
+    # 8 case Ibm866;
+    # 9 case Iso8859_2;
+    # 10 case Iso8859_3;
+    # 11 case Iso8859_4;
+    # 12 case Iso8859_5;
+    # 13 case Iso8859_6;
+    # 14 case Iso8859_7;
+    # 15 case Iso8859_8;
+    # 16 case Iso8859_8I;
+    # 17 case Iso8859_10;
+    # 18 case Iso8859_13;
+    # 19 case Iso8859_14;
+    # 20 case Iso8859_15;
+    # 21 case Iso8859_16;
+    # 22 case Koi8R;
+    # 23 case Koi8U;
+    # 24 case Macintosh;
+    # 25 case Windows874;
+    # 26 case Windows1250;
+    # 27 case Windows1251;
+    # 28 case Windows1252;
+    # 29 case Windows1253;
+    # 30 case Windows1254;
+    # 31 case Windows1255;
+    # 32 case Windows1256;
+    # 33 case Windows1257;
+    # 34 case Windows1258;
+    # 35 case XMacCyrillic;
+    # 36 case ShiftJis;
+    # 37 case EucJp;
+    # 38 case Iso2022Jp;
+    # 39 case Gbk;
+    # 40 case Gb18030;
+    # 41 case Big5;
+    # 42 case EucKr;
+    # 43 case XUserDefined;
+    # 44 case Replacement;
 }
 
 public data BomKind [copy] {
-    case None;
-    case Utf8;
-    case Utf16Le;
-    case Utf16Be;
-    case Utf32Le;
-    case Utf32Be;
+    # 1 case None;
+    # 2 case Utf8;
+    # 3 case Utf16Le;
+    # 4 case Utf16Be;
+    # 5 case Utf32Le;
+    # 6 case Utf32Be;
 }
 
 public data BomDetection [copy] {
-    kind: BomKind;
-    byte_length: u64;
+    # 1 kind: BomKind;
+    # 2 byte_length: u64;
 }
 
 public data TranscodeMode [copy] {
-    case Strict;
-    case Lossy;
+    # 1 case Strict;
+    # 2 case Lossy;
 }
 
 public data TranscodeResult [copy] {
