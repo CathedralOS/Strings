@@ -1,0 +1,48 @@
+use operations/ucd/identifier_data.omg;
+
+// UAX #31 ID_Start and ID_Continue, without language-specific additions.
+// Every start is also a continuation. Non-scalars have neither property.
+public data Properties [copy] {
+    start: bool8;
+    continuation: bool8;
+}
+
+public machine lookup(
+    scalar: u32
+) -> Properties
+    reaches none
+{
+    let bits: u8 = match {
+        scalar > 0x10ffff -> 0,
+        (scalar >= 65 && scalar <= 90) || (scalar >= 97 && scalar <= 122) -> 3,
+        (scalar >= 48 && scalar <= 57) || scalar == 95 -> 1,
+        scalar < 128 -> 0,
+        _ -> packed(scalar, |identifier_data|::directory(), |identifier_data|::pages())
+    };
+    Properties { start: bits == 3, continuation: bits != 0 }
+}
+
+// A directory byte selects a shared page of 256 code points. Each
+// byte within that page holds four consecutive two-bit properties.
+machine packed(
+    scalar: u32,
+    directory: @[u8],
+    pages: @[u8]
+) -> u8
+    reaches none
+{
+    let block: u64 = (scalar >> 8u32) as u64;
+    let bits: u8 = match block < directory.length {
+        false -> 0,
+        true -> {
+            let page: u64 = directory[block] as u64;
+            let offset: u64 = page * 64 + (((scalar >> 2u32) & 63u32) as u64);
+            let shift: u8 = ((scalar & 3u32) * 2u32) as u8;
+            match offset < pages.length {
+                true -> (pages[offset] >> shift) & 3u8,
+                false -> 0
+            }
+        }
+    };
+    bits
+}
