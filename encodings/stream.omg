@@ -1,0 +1,3222 @@
+// Zero-allocation, chunked streaming transcoder (`reaches none`, 0 traps) for all 44 encodings.
+// Matches one-shot WHATWG codecs byte-for-byte down to 1-byte input chunks and 1-byte output buffers,
+// with SIMD bulk ASCII fast paths on all 40 ASCII-compatible encodings.
+use {omega}/language/core/collections/slice.omg as slice_ops;
+use encodings/cjk/tables/big5.omg as big5_table;
+use encodings/cjk/tables/euc_kr.omg as euc_kr_table;
+use encodings/cjk/tables/gb18030.omg as gb18030_table;
+use encodings/cjk/tables/jis0208.omg as jis0208_table;
+use encodings/cjk/tables/jis0212.omg as jis0212_table;
+use encodings/domains.omg as encoding_domains;
+use encodings/registry.omg as encoding_registry;
+use encodings/unicode/utf8.omg as utf8_codec;
+use operations/simd_scan.omg;
+
+const ISO_STATE_ASCII: u8 = 0u8;
+const ISO_STATE_ROMAN: u8 = 1u8;
+const ISO_STATE_KATAKANA: u8 = 2u8;
+const ISO_STATE_JIS0208: u8 = 3u8;
+
+const REPLACEMENT_ASCII_BYTE: u8 = 63u8;
+
+public data StreamStatus [copy] {
+    # 1 case InputEmpty;
+    # 2 case OutputFull;
+    # 3 case InvalidInput;
+}
+
+public data StreamStep [copy] {
+    # 1 bytes_read: u64;
+    # 2 bytes_written: u64;
+    # 3 status: StreamStatus;
+    # 4 had_replacements: bool8;
+}
+
+public data StreamDecoder [copy] {
+    encoding: |encoding_domains|::EncodingId;
+    pending_in: [u8; 4];
+    pending_in_len: u8;
+    pending_out: [u8; 8];
+    pending_out_off: u8;
+    pending_out_len: u8;
+    iso_state: u8;
+    iso_output_flag: bool8;
+    replacement_errored: bool8;
+}
+
+public data StreamEncoder [copy] {
+    encoding: |encoding_domains|::EncodingId;
+    pending_in: [u8; 4];
+    pending_in_len: u8;
+    pending_out: [u8; 8];
+    pending_out_off: u8;
+    pending_out_len: u8;
+    iso_state: u8;
+    finished_iso_escape: bool8;
+}
+
+public machine decoder_new(
+    encoding: |encoding_domains|::EncodingId
+) -> StreamDecoder
+    reaches none
+{
+    StreamDecoder {
+        encoding: encoding,
+        pending_in: [0u8, 0u8, 0u8, 0u8],
+        pending_in_len: 0u8,
+        pending_out: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        pending_out_off: 0u8,
+        pending_out_len: 0u8,
+        iso_state: ISO_STATE_ASCII,
+        iso_output_flag: false,
+        replacement_errored: false
+    }
+}
+
+public machine encoder_new(
+    encoding: |encoding_domains|::EncodingId
+) -> StreamEncoder
+    reaches none
+{
+    StreamEncoder {
+        encoding: encoding,
+        pending_in: [0u8, 0u8, 0u8, 0u8],
+        pending_in_len: 0u8,
+        pending_out: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        pending_out_off: 0u8,
+        pending_out_len: 0u8,
+        iso_state: ISO_STATE_ASCII,
+        finished_iso_escape: false
+    }
+}
+
+machine is_ascii_compatible_encoding(
+    encoding: |encoding_domains|::EncodingId
+) -> bool8
+    reaches none
+{
+    transition encoding {
+        |encoding_domains|::EncodingId::Utf16Le -> false,
+        |encoding_domains|::EncodingId::Utf16Be -> false,
+        |encoding_domains|::EncodingId::Utf32Le -> false,
+        |encoding_domains|::EncodingId::Utf32Be -> false,
+        |encoding_domains|::EncodingId::Iso2022Jp -> false,
+        |encoding_domains|::EncodingId::Replacement -> false,
+        _ -> true
+    }
+}
+
+machine is_single_byte_encoding(
+    encoding: |encoding_domains|::EncodingId
+) -> bool8
+    reaches none
+{
+    transition encoding {
+        |encoding_domains|::EncodingId::Utf8 -> false,
+        |encoding_domains|::EncodingId::Utf16Le -> false,
+        |encoding_domains|::EncodingId::Utf16Be -> false,
+        |encoding_domains|::EncodingId::Utf32Le -> false,
+        |encoding_domains|::EncodingId::Utf32Be -> false,
+        |encoding_domains|::EncodingId::ShiftJis -> false,
+        |encoding_domains|::EncodingId::EucJp -> false,
+        |encoding_domains|::EncodingId::Iso2022Jp -> false,
+        |encoding_domains|::EncodingId::Gbk -> false,
+        |encoding_domains|::EncodingId::Gb18030 -> false,
+        |encoding_domains|::EncodingId::Big5 -> false,
+        |encoding_domains|::EncodingId::EucKr -> false,
+        |encoding_domains|::EncodingId::Replacement -> false,
+        _ -> true
+    }
+}
+
+data Window4 [copy] {
+    bytes: [u8; 4];
+    length: u64;
+}
+
+machine build_window4(
+    pending: @[u8; 4],
+    pending_len: u8,
+    input: @[u8],
+    input_offset: u64
+) -> Window4
+    requires input_offset <= input.length
+    reaches none
+{
+    let clamped_pending: u64 = match pending_len <= 4u8 {
+        true -> pending_len as u64,
+        false -> 4u64
+    };
+    let b0: u8 = pick_byte(pending, clamped_pending, input, input_offset, 0u64);
+    let b1: u8 = pick_byte(pending, clamped_pending, input, input_offset, 1u64);
+    let b2: u8 = pick_byte(pending, clamped_pending, input, input_offset, 2u64);
+    let b3: u8 = pick_byte(pending, clamped_pending, input, input_offset, 3u64);
+    let input_rem: u64 = input.length - input_offset;
+    let total_len: u64 = match input_rem >= 4u64 - clamped_pending {
+        true -> 4u64,
+        false -> clamped_pending + input_rem
+    };
+    Window4 { bytes: [b0, b1, b2, b3], length: total_len }
+
+    machine pick_byte(
+        pending: @[u8; 4],
+        pending_len: u64,
+        input: @[u8],
+        input_offset: u64,
+        slot: u64
+    ) -> u8
+        requires pending_len <= 4u64 && input_offset <= input.length && slot < 4u64
+        reaches none
+    {
+        transition slot < pending_len {
+            true -> pending[slot],
+            false -> pick_from_input(input, input_offset, slot - pending_len)
+        }
+
+        machine pick_from_input(
+            input: @[u8],
+            input_offset: u64,
+            delta: u64
+        ) -> u8
+            requires input_offset <= input.length
+            reaches none
+        {
+            transition delta < input.length - input_offset {
+                true -> input[input_offset + delta],
+                false -> 0u8
+            }
+        }
+    }
+}
+
+data DecodeUnit [copy] {
+    // kind: 0 = NeedsMoreInput, 1 = EmitScalar, 2 = EmitTwoScalars, 3 = NoOutput (escape / skip), 4 = Error
+    kind: u8;
+    consumed: u64;
+    scalar_one: u32;
+    scalar_two: u32;
+    next_iso_state: u8;
+    next_iso_output_flag: bool8;
+}
+
+machine unit_needs_more(
+    iso_state: u8,
+    iso_output_flag: bool8
+) -> DecodeUnit
+    reaches none
+{
+    DecodeUnit {
+        kind: 0u8,
+        consumed: 0u64,
+        scalar_one: 0u32,
+        scalar_two: 0u32,
+        next_iso_state: iso_state,
+        next_iso_output_flag: iso_output_flag
+    }
+}
+
+machine unit_scalar(
+    consumed: u64,
+    scalar: u32,
+    iso_state: u8,
+    iso_output_flag: bool8
+) -> DecodeUnit
+    reaches none
+{
+    DecodeUnit {
+        kind: 1u8,
+        consumed: consumed,
+        scalar_one: scalar,
+        scalar_two: 0u32,
+        next_iso_state: iso_state,
+        next_iso_output_flag: iso_output_flag
+    }
+}
+
+machine unit_two_scalars(
+    consumed: u64,
+    first_scalar: u32,
+    second_scalar: u32,
+    iso_state: u8,
+    iso_output_flag: bool8
+) -> DecodeUnit
+    reaches none
+{
+    DecodeUnit {
+        kind: 2u8,
+        consumed: consumed,
+        scalar_one: first_scalar,
+        scalar_two: second_scalar,
+        next_iso_state: iso_state,
+        next_iso_output_flag: iso_output_flag
+    }
+}
+
+machine unit_no_output(
+    consumed: u64,
+    iso_state: u8,
+    iso_output_flag: bool8
+) -> DecodeUnit
+    reaches none
+{
+    DecodeUnit {
+        kind: 3u8,
+        consumed: consumed,
+        scalar_one: 0u32,
+        scalar_two: 0u32,
+        next_iso_state: iso_state,
+        next_iso_output_flag: iso_output_flag
+    }
+}
+
+machine unit_eof_or_more(
+    is_last: bool8,
+    eof_consumed: u64,
+    iso_state: u8,
+    iso_output_flag: bool8
+) -> DecodeUnit
+    reaches none
+{
+    transition is_last {
+        true -> unit_error(eof_consumed, iso_state, false),
+        false -> unit_needs_more(iso_state, iso_output_flag)
+    }
+}
+
+machine unit_error(
+    consumed: u64,
+    iso_state: u8,
+    iso_output_flag: bool8
+) -> DecodeUnit
+    reaches none
+{
+    DecodeUnit {
+        kind: 4u8,
+        consumed: consumed,
+        scalar_one: 0u32,
+        scalar_two: 0u32,
+        next_iso_state: iso_state,
+        next_iso_output_flag: iso_output_flag
+    }
+}
+
+// --- Per-encoding single-unit streaming decoders ---
+
+machine decode_unit_utf8(
+    win: Window4,
+    is_last: bool8
+) -> DecodeUnit
+    requires win.length >= 1u64 && win.length <= 4u64
+    reaches none
+{
+    let b0: u8 = win.bytes[0u64];
+    transition {
+        b0 <= 0x7Fu8 -> unit_scalar(1u64, b0 as u32, ISO_STATE_ASCII, false),
+        b0 >= 0xC2u8 && b0 <= 0xDFu8 -> check_2byte(win, is_last, b0),
+        b0 >= 0xE0u8 && b0 <= 0xEFu8 -> check_3byte(win, is_last, b0),
+        b0 >= 0xF0u8 && b0 <= 0xF4u8 -> check_4byte(win, is_last, b0),
+        _ -> unit_error(1u64, ISO_STATE_ASCII, false)
+    }
+
+    machine check_2byte(
+        win: Window4,
+        is_last: bool8,
+        b0: u8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        requires b0 >= 0xC2u8 && b0 <= 0xDFu8
+        reaches none
+    {
+        transition win.length < 2u64 {
+            true -> unit_eof_or_more(is_last, 1u64, ISO_STATE_ASCII, false),
+            false -> decode_2byte(b0, win.bytes[1u64])
+        }
+
+        machine decode_2byte(
+            b0: u8,
+            b1: u8
+        ) -> DecodeUnit
+            requires b0 >= 0xC2u8 && b0 <= 0xDFu8
+            reaches none
+        {
+            transition b1 >= 0x80u8 && b1 <= 0xBFu8 {
+                true -> unit_scalar(2u64, (((b0 & 0x1Fu8) as u32) << 6u32) | ((b1 & 0x3Fu8) as u32), ISO_STATE_ASCII, false),
+                false -> unit_error(1u64, ISO_STATE_ASCII, false)
+            }
+        }
+    }
+
+    machine check_3byte(
+        win: Window4,
+        is_last: bool8,
+        b0: u8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        requires b0 >= 0xE0u8 && b0 <= 0xEFu8
+        reaches none
+    {
+        let min_b1: u8 = match b0 == 0xE0u8 {
+            true -> 0xA0u8,
+            false -> 0x80u8
+        };
+        let max_b1: u8 = match b0 == 0xEDu8 {
+            true -> 0x9Fu8,
+            false -> 0xBFu8
+        };
+        transition win.length < 2u64 {
+            true -> unit_eof_or_more(is_last, 1u64, ISO_STATE_ASCII, false),
+            false -> check_b1(win, is_last, b0, win.bytes[1u64], min_b1, max_b1)
+        }
+
+        machine check_b1(
+            win: Window4,
+            is_last: bool8,
+            b0: u8,
+            b1: u8,
+            min_b1: u8,
+            max_b1: u8
+        ) -> DecodeUnit
+            requires win.length >= 2u64 && win.length <= 4u64
+            requires b0 >= 0xE0u8 && b0 <= 0xEFu8
+            reaches none
+        {
+            transition b1 < min_b1 || b1 > max_b1 {
+                true -> unit_error(1u64, ISO_STATE_ASCII, false),
+                false -> check_b2(win, is_last, b0, b1)
+            }
+        }
+
+        machine check_b2(
+            win: Window4,
+            is_last: bool8,
+            b0: u8,
+            b1: u8
+        ) -> DecodeUnit
+            requires win.length >= 2u64 && win.length <= 4u64
+            requires b0 >= 0xE0u8 && b0 <= 0xEFu8
+            reaches none
+        {
+            transition win.length < 3u64 {
+                true -> unit_eof_or_more(is_last, 2u64, ISO_STATE_ASCII, false),
+                false -> finish_3byte(b0, b1, win.bytes[2u64])
+            }
+        }
+
+        machine finish_3byte(
+            b0: u8,
+            b1: u8,
+            b2: u8
+        ) -> DecodeUnit
+            reaches none
+        {
+            transition b2 >= 0x80u8 && b2 <= 0xBFu8 {
+                true -> unit_scalar(3u64, (((b0 & 0x0Fu8) as u32) << 12u32) | (((b1 & 0x3Fu8) as u32) << 6u32) | ((b2 & 0x3Fu8) as u32), ISO_STATE_ASCII, false),
+                false -> unit_error(2u64, ISO_STATE_ASCII, false)
+            }
+        }
+    }
+
+    machine check_4byte(
+        win: Window4,
+        is_last: bool8,
+        b0: u8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        requires b0 >= 0xF0u8 && b0 <= 0xF4u8
+        reaches none
+    {
+        let min_b1: u8 = match b0 == 0xF0u8 {
+            true -> 0x90u8,
+            false -> 0x80u8
+        };
+        let max_b1: u8 = match b0 == 0xF4u8 {
+            true -> 0x8Fu8,
+            false -> 0xBFu8
+        };
+        transition win.length < 2u64 {
+            true -> unit_eof_or_more(is_last, 1u64, ISO_STATE_ASCII, false),
+            false -> check_b1(win, is_last, b0, win.bytes[1u64], min_b1, max_b1)
+        }
+
+        machine check_b1(
+            win: Window4,
+            is_last: bool8,
+            b0: u8,
+            b1: u8,
+            min_b1: u8,
+            max_b1: u8
+        ) -> DecodeUnit
+            requires win.length >= 2u64 && win.length <= 4u64
+            requires b0 >= 0xF0u8 && b0 <= 0xF4u8
+            reaches none
+        {
+            transition b1 < min_b1 || b1 > max_b1 {
+                true -> unit_error(1u64, ISO_STATE_ASCII, false),
+                false -> check_b2(win, is_last, b0, b1)
+            }
+        }
+
+        machine check_b2(
+            win: Window4,
+            is_last: bool8,
+            b0: u8,
+            b1: u8
+        ) -> DecodeUnit
+            requires win.length >= 2u64 && win.length <= 4u64
+            requires b0 >= 0xF0u8 && b0 <= 0xF4u8
+            reaches none
+        {
+            transition win.length < 3u64 {
+                true -> unit_eof_or_more(is_last, 2u64, ISO_STATE_ASCII, false),
+                false -> verify_b2(win, is_last, b0, b1, win.bytes[2u64])
+            }
+        }
+
+        machine verify_b2(
+            win: Window4,
+            is_last: bool8,
+            b0: u8,
+            b1: u8,
+            b2: u8
+        ) -> DecodeUnit
+            requires win.length >= 3u64 && win.length <= 4u64
+            requires b0 >= 0xF0u8 && b0 <= 0xF4u8
+            reaches none
+        {
+            transition b2 < 0x80u8 || b2 > 0xBFu8 {
+                true -> unit_error(2u64, ISO_STATE_ASCII, false),
+                false -> check_b3(win, is_last, b0, b1, b2)
+            }
+        }
+
+        machine check_b3(
+            win: Window4,
+            is_last: bool8,
+            b0: u8,
+            b1: u8,
+            b2: u8
+        ) -> DecodeUnit
+            requires win.length >= 3u64 && win.length <= 4u64
+            requires b0 >= 0xF0u8 && b0 <= 0xF4u8
+            reaches none
+        {
+            transition win.length < 4u64 {
+                true -> unit_eof_or_more(is_last, 3u64, ISO_STATE_ASCII, false),
+                false -> finish_4byte(b0, b1, b2, win.bytes[3u64])
+            }
+        }
+
+        machine finish_4byte(
+            b0: u8,
+            b1: u8,
+            b2: u8,
+            b3: u8
+        ) -> DecodeUnit
+            reaches none
+        {
+            transition b3 >= 0x80u8 && b3 <= 0xBFu8 {
+                true ->
+                    unit_scalar(
+                        4u64,
+                        (((b0 & 0x07u8) as u32) << 18u32) | (((b1 & 0x3Fu8) as u32) << 12u32) | (((b2 & 0x3Fu8) as u32) << 6u32) | ((b3 & 0x3Fu8) as u32),
+                        ISO_STATE_ASCII,
+                        false
+                    ),
+                false -> unit_error(3u64, ISO_STATE_ASCII, false)
+            }
+        }
+    }
+}
+
+machine decode_unit_utf16(
+    win: Window4,
+    is_last: bool8,
+    big_endian: bool8
+) -> DecodeUnit
+    requires win.length >= 1u64 && win.length <= 4u64
+    reaches none
+{
+    transition win.length < 2u64 {
+        true -> unit_eof_or_more(is_last, 1u64, ISO_STATE_ASCII, false),
+        false -> decode_first_unit(win, is_last, big_endian)
+    }
+
+    machine read_u16(
+        lo: u8,
+        hi: u8,
+        big_endian: bool8
+    ) -> u32
+        reaches none
+    {
+        transition big_endian {
+            true -> ((lo as u32) << 8u32) | (hi as u32),
+            false -> (lo as u32) | ((hi as u32) << 8u32)
+        }
+    }
+
+    machine decode_first_unit(
+        win: Window4,
+        is_last: bool8,
+        big_endian: bool8
+    ) -> DecodeUnit
+        requires win.length >= 2u64 && win.length <= 4u64
+        reaches none
+    {
+        let first_unit: u32 = read_u16(win.bytes[0u64], win.bytes[1u64], big_endian);
+        transition {
+            first_unit >= 0xD800u32 && first_unit <= 0xDBFFu32 -> decode_surrogate_pair(win, is_last, big_endian, first_unit),
+            first_unit >= 0xDC00u32 && first_unit <= 0xDFFFu32 -> unit_error(2u64, ISO_STATE_ASCII, false),
+            _ -> unit_scalar(2u64, first_unit, ISO_STATE_ASCII, false)
+        }
+    }
+
+    machine decode_surrogate_pair(
+        win: Window4,
+        is_last: bool8,
+        big_endian: bool8,
+        high_unit: u32
+    ) -> DecodeUnit
+        requires win.length >= 2u64 && win.length <= 4u64
+        requires high_unit >= 0xD800u32 && high_unit <= 0xDBFFu32
+        reaches none
+    {
+        transition win.length < 4u64 {
+            true -> unit_eof_or_more(is_last, 2u64, ISO_STATE_ASCII, false),
+            false -> check_low_unit(high_unit, win.bytes[2u64], win.bytes[3u64], big_endian)
+        }
+
+        machine check_low_unit(
+            high_unit: u32,
+            low_b0: u8,
+            low_b1: u8,
+            big_endian: bool8
+        ) -> DecodeUnit
+            requires high_unit >= 0xD800u32 && high_unit <= 0xDBFFu32
+            reaches none
+        {
+            let low_unit: u32 = read_u16(low_b0, low_b1, big_endian);
+            transition low_unit >= 0xDC00u32 && low_unit <= 0xDFFFu32 {
+                true -> unit_scalar(4u64, 0x10000u32 + ((high_unit - 0xD800u32) * 1024u32) + (low_unit - 0xDC00u32), ISO_STATE_ASCII, false),
+                false -> unit_error(2u64, ISO_STATE_ASCII, false)
+            }
+        }
+    }
+}
+
+machine decode_unit_utf32(
+    win: Window4,
+    is_last: bool8,
+    big_endian: bool8
+) -> DecodeUnit
+    requires win.length >= 1u64 && win.length <= 4u64
+    reaches none
+{
+    transition win.length < 4u64 {
+        true -> unit_eof_or_more(is_last, win.length, ISO_STATE_ASCII, false),
+        false -> decode_quad(win, big_endian)
+    }
+
+    machine decode_quad(
+        win: Window4,
+        big_endian: bool8
+    ) -> DecodeUnit
+        requires win.length == 4u64
+        reaches none
+    {
+        let scalar: u32 = match big_endian {
+            true -> ((win.bytes[0u64] as u32) << 24u32) | ((win.bytes[1u64] as u32) << 16u32) | ((win.bytes[2u64] as u32) << 8u32) | (win.bytes[3u64] as u32),
+            false -> (win.bytes[0u64] as u32) | ((win.bytes[1u64] as u32) << 8u32) | ((win.bytes[2u64] as u32) << 16u32) | ((win.bytes[3u64] as u32) << 24u32)
+        };
+        let valid: bool8 = |utf8_codec|::is_valid_unicode_scalar(scalar);
+        transition valid {
+            true -> unit_scalar(4u64, scalar, ISO_STATE_ASCII, false),
+            false -> unit_error(4u64, ISO_STATE_ASCII, false)
+        }
+    }
+}
+
+machine decode_unit_shift_jis(
+    win: Window4,
+    is_last: bool8
+) -> DecodeUnit
+    requires win.length >= 1u64 && win.length <= 4u64
+    reaches none
+{
+    let b0: u8 = win.bytes[0u64];
+    transition {
+        b0 <= 0x80u8 -> unit_scalar(1u64, b0 as u32, ISO_STATE_ASCII, false),
+        b0 >= 0xA1u8 && b0 <= 0xDFu8 -> unit_scalar(1u64, 0xFF61u32 + ((b0 - 0xA1u8) as u32), ISO_STATE_ASCII, false),
+        (b0 >= 0x81u8 && b0 <= 0x9Fu8) || (b0 >= 0xE0u8 && b0 <= 0xFCu8) -> check_pair(win, is_last, b0),
+        _ -> unit_error(1u64, ISO_STATE_ASCII, false)
+    }
+
+    machine check_pair(
+        win: Window4,
+        is_last: bool8,
+        lead: u8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        requires (lead >= 0x81u8 && lead <= 0x9Fu8) || (lead >= 0xE0u8 && lead <= 0xFCu8)
+        reaches none
+    {
+        transition win.length < 2u64 {
+            true -> unit_eof_or_more(is_last, 1u64, ISO_STATE_ASCII, false),
+            false -> decode_pair(lead, win.bytes[1u64])
+        }
+
+        machine decode_pair(
+            lead: u8,
+            trail: u8
+        ) -> DecodeUnit
+            requires (lead >= 0x81u8 && lead <= 0x9Fu8) || (lead >= 0xE0u8 && lead <= 0xFCu8)
+            reaches none
+        {
+            let bad_step: u64 = match trail <= 0x7Fu8 {
+                true -> 1u64,
+                false -> 2u64
+            };
+            transition (trail >= 0x40u8 && trail <= 0x7Eu8) || (trail >= 0x80u8 && trail <= 0xFCu8) {
+                true -> lookup_pair(lead, trail, bad_step),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+
+        machine lookup_pair(
+            lead: u8,
+            trail: u8,
+            bad_step: u64
+        ) -> DecodeUnit
+            requires (lead >= 0x81u8 && lead <= 0x9Fu8) || (lead >= 0xE0u8 && lead <= 0xFCu8)
+            requires (trail >= 0x40u8 && trail <= 0x7Eu8) || (trail >= 0x80u8 && trail <= 0xFCu8)
+            reaches none
+        {
+            let lead_offset: u64 = match lead < 0xA0u8 {
+                true -> 0x81u64,
+                false -> 0xC1u64
+            };
+            let trail_offset: u64 = match trail < 0x7Fu8 {
+                true -> 0x40u64,
+                false -> 0x41u64
+            };
+            let pointer: u64 = ((((lead as u64) - lead_offset) * 188u64) + ((trail as u64) - trail_offset));
+            transition pointer >= 8836u64 && pointer <= 10715u64 {
+                true -> unit_scalar(2u64, (0xE000u64 - 8836u64 + pointer) as u32, ISO_STATE_ASCII, false),
+                false -> lookup_jis0208(pointer, bad_step)
+            }
+        }
+
+        machine lookup_jis0208(
+            pointer: u64,
+            bad_step: u64
+        ) -> DecodeUnit
+            reaches none
+        {
+            let scalar: u32 = |jis0208_table|::jis0208_decode_pointer(pointer);
+            transition scalar != 0u32 {
+                true -> unit_scalar(2u64, scalar, ISO_STATE_ASCII, false),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+    }
+}
+
+machine decode_unit_euc_jp(
+    win: Window4,
+    is_last: bool8
+) -> DecodeUnit
+    requires win.length >= 1u64 && win.length <= 4u64
+    reaches none
+{
+    let b0: u8 = win.bytes[0u64];
+    transition {
+        b0 <= 0x7Fu8 -> unit_scalar(1u64, b0 as u32, ISO_STATE_ASCII, false),
+        b0 == 0x8Eu8 -> check_katakana(win, is_last),
+        b0 == 0x8Fu8 -> check_jis0212(win, is_last),
+        b0 >= 0xA1u8 && b0 <= 0xFEu8 -> check_jis0208(win, is_last, b0),
+        _ -> unit_error(1u64, ISO_STATE_ASCII, false)
+    }
+
+    machine check_katakana(
+        win: Window4,
+        is_last: bool8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        reaches none
+    {
+        transition win.length < 2u64 {
+            true -> unit_eof_or_more(is_last, 1u64, ISO_STATE_ASCII, false),
+            false -> decode_kata(win.bytes[1u64])
+        }
+
+        machine decode_kata(
+            trail: u8
+        ) -> DecodeUnit
+            reaches none
+        {
+            let bad_step: u64 = match trail <= 0x7Fu8 {
+                true -> 1u64,
+                false -> 2u64
+            };
+            transition trail >= 0xA1u8 && trail <= 0xDFu8 {
+                true -> unit_scalar(2u64, 0xFF61u32 + ((trail - 0xA1u8) as u32), ISO_STATE_ASCII, false),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+    }
+
+    machine check_jis0212(
+        win: Window4,
+        is_last: bool8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        reaches none
+    {
+        transition win.length < 2u64 {
+            true -> unit_eof_or_more(is_last, 1u64, ISO_STATE_ASCII, false),
+            false -> verify_second(win, is_last, win.bytes[1u64])
+        }
+
+        machine verify_second(
+            win: Window4,
+            is_last: bool8,
+            second: u8
+        ) -> DecodeUnit
+            requires win.length >= 2u64 && win.length <= 4u64
+            reaches none
+        {
+            let bad_step: u64 = match second <= 0x7Fu8 {
+                true -> 1u64,
+                false -> 2u64
+            };
+            transition second >= 0xA1u8 && second <= 0xFEu8 {
+                true -> check_third(win, is_last, second),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+
+        machine check_third(
+            win: Window4,
+            is_last: bool8,
+            second: u8
+        ) -> DecodeUnit
+            requires win.length >= 2u64 && win.length <= 4u64
+            requires second >= 0xA1u8 && second <= 0xFEu8
+            reaches none
+        {
+            transition win.length < 3u64 {
+                true -> unit_eof_or_more(is_last, 2u64, ISO_STATE_ASCII, false),
+                false -> finish_jis0212(second, win.bytes[2u64])
+            }
+        }
+
+        machine finish_jis0212(
+            second: u8,
+            third: u8
+        ) -> DecodeUnit
+            requires second >= 0xA1u8 && second <= 0xFEu8
+            reaches none
+        {
+            let bad_step: u64 = match third <= 0x7Fu8 {
+                true -> 2u64,
+                false -> 3u64
+            };
+            transition third >= 0xA1u8 && third <= 0xFEu8 {
+                true -> lookup_0212(second, third, bad_step),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+
+        machine lookup_0212(
+            second: u8,
+            third: u8,
+            bad_step: u64
+        ) -> DecodeUnit
+            requires second >= 0xA1u8 && second <= 0xFEu8 && third >= 0xA1u8 && third <= 0xFEu8
+            reaches none
+        {
+            let pointer: u64 = (((second - 0xA1u8) as u64) * 94u64) + ((third - 0xA1u8) as u64);
+            let scalar: u32 = |jis0212_table|::jis0212_decode_pointer(pointer);
+            transition scalar != 0u32 {
+                true -> unit_scalar(3u64, scalar, ISO_STATE_ASCII, false),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+    }
+
+    machine check_jis0208(
+        win: Window4,
+        is_last: bool8,
+        lead: u8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        requires lead >= 0xA1u8 && lead <= 0xFEu8
+        reaches none
+    {
+        transition win.length < 2u64 {
+            true -> unit_eof_or_more(is_last, 1u64, ISO_STATE_ASCII, false),
+            false -> finish_0208(lead, win.bytes[1u64])
+        }
+
+        machine finish_0208(
+            lead: u8,
+            trail: u8
+        ) -> DecodeUnit
+            requires lead >= 0xA1u8 && lead <= 0xFEu8
+            reaches none
+        {
+            let bad_step: u64 = match trail <= 0x7Fu8 {
+                true -> 1u64,
+                false -> 2u64
+            };
+            transition trail >= 0xA1u8 && trail <= 0xFEu8 {
+                true -> lookup_0208(lead, trail, bad_step),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+
+        machine lookup_0208(
+            lead: u8,
+            trail: u8,
+            bad_step: u64
+        ) -> DecodeUnit
+            requires lead >= 0xA1u8 && lead <= 0xFEu8 && trail >= 0xA1u8 && trail <= 0xFEu8
+            reaches none
+        {
+            let pointer: u64 = (((lead - 0xA1u8) as u64) * 94u64) + ((trail - 0xA1u8) as u64);
+            let scalar: u32 = |jis0208_table|::jis0208_decode_pointer(pointer);
+            transition scalar != 0u32 {
+                true -> unit_scalar(2u64, scalar, ISO_STATE_ASCII, false),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+    }
+}
+
+machine decode_unit_iso_2022_jp(
+    win: Window4,
+    is_last: bool8,
+    iso_state: u8,
+    iso_output_flag: bool8
+) -> DecodeUnit
+    requires win.length >= 1u64 && win.length <= 4u64
+    reaches none
+{
+    let b0: u8 = win.bytes[0u64];
+    transition b0 == 0x1Bu8 {
+        true -> check_escape(win, is_last, iso_state, iso_output_flag),
+        false -> decode_state_byte(win, is_last, iso_state, b0)
+    }
+
+    machine check_escape(
+        win: Window4,
+        is_last: bool8,
+        iso_state: u8,
+        iso_output_flag: bool8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        reaches none
+    {
+        transition win.length < 2u64 {
+            true -> unit_eof_or_more(is_last, 1u64, iso_state, iso_output_flag),
+            false -> check_esc_second(win, is_last, iso_state, iso_output_flag, win.bytes[1u64])
+        }
+
+        machine check_esc_second(
+            win: Window4,
+            is_last: bool8,
+            iso_state: u8,
+            iso_output_flag: bool8,
+            b1: u8
+        ) -> DecodeUnit
+            requires win.length >= 2u64 && win.length <= 4u64
+            reaches none
+        {
+            transition b1 != 0x24u8 && b1 != 0x28u8 {
+                true -> unit_error(1u64, iso_state, false),
+                false -> check_esc_third(win, is_last, iso_state, iso_output_flag, b1)
+            }
+        }
+
+        machine check_esc_third(
+            win: Window4,
+            is_last: bool8,
+            iso_state: u8,
+            iso_output_flag: bool8,
+            b1: u8
+        ) -> DecodeUnit
+            requires win.length >= 2u64 && win.length <= 4u64
+            reaches none
+        {
+            transition win.length < 3u64 {
+                true -> unit_eof_or_more(is_last, 1u64, iso_state, iso_output_flag),
+                false -> finish_escape(iso_state, iso_output_flag, b1, win.bytes[2u64])
+            }
+        }
+
+        machine finish_escape(
+            iso_state: u8,
+            iso_output_flag: bool8,
+            b1: u8,
+            b2: u8
+        ) -> DecodeUnit
+            reaches none
+        {
+            let matched_state: u8 = match {
+                b1 == 0x28u8 && b2 == 0x42u8 -> ISO_STATE_ASCII,
+                b1 == 0x28u8 && b2 == 0x4Au8 -> ISO_STATE_ROMAN,
+                b1 == 0x28u8 && b2 == 0x49u8 -> ISO_STATE_KATAKANA,
+                b1 == 0x24u8 && (b2 == 0x40u8 || b2 == 0x42u8) -> ISO_STATE_JIS0208,
+                _ -> 255u8
+            };
+            transition {
+                matched_state == 255u8 -> unit_error(1u64, iso_state, false),
+                iso_output_flag -> unit_error(3u64, matched_state, true),
+                _ -> unit_no_output(3u64, matched_state, true)
+            }
+        }
+    }
+
+    machine decode_state_byte(
+        win: Window4,
+        is_last: bool8,
+        iso_state: u8,
+        b0: u8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        reaches none
+    {
+        transition iso_state {
+            0u8 -> decode_ascii(b0),
+            1u8 -> decode_roman(b0),
+            2u8 -> decode_kata(b0),
+            _ -> decode_jis(win, is_last, b0)
+        }
+
+        machine decode_ascii(
+            b0: u8
+        ) -> DecodeUnit
+            reaches none
+        {
+            transition b0 <= 0x7Fu8 && b0 != 0x0Eu8 && b0 != 0x0Fu8 && b0 != 0x1Bu8 {
+                true -> unit_scalar(1u64, b0 as u32, ISO_STATE_ASCII, false),
+                false -> unit_error(1u64, ISO_STATE_ASCII, false)
+            }
+        }
+
+        machine decode_roman(
+            b0: u8
+        ) -> DecodeUnit
+            reaches none
+        {
+            let scalar: u32 = match {
+                b0 == 0x5Cu8 -> 0x00A5u32,
+                b0 == 0x7Eu8 -> 0x203Eu32,
+                _ -> b0 as u32
+            };
+            transition b0 <= 0x7Fu8 && b0 != 0x0Eu8 && b0 != 0x0Fu8 && b0 != 0x1Bu8 {
+                true -> unit_scalar(1u64, scalar, ISO_STATE_ROMAN, false),
+                false -> unit_error(1u64, ISO_STATE_ROMAN, false)
+            }
+        }
+
+        machine decode_kata(
+            b0: u8
+        ) -> DecodeUnit
+            reaches none
+        {
+            transition b0 >= 0x21u8 && b0 <= 0x5Fu8 {
+                true -> unit_scalar(1u64, 0xFF61u32 + ((b0 - 0x21u8) as u32), ISO_STATE_KATAKANA, false),
+                false -> unit_error(1u64, ISO_STATE_KATAKANA, false)
+            }
+        }
+
+        machine decode_jis(
+            win: Window4,
+            is_last: bool8,
+            lead: u8
+        ) -> DecodeUnit
+            requires win.length >= 1u64 && win.length <= 4u64
+            reaches none
+        {
+            transition lead >= 0x21u8 && lead <= 0x7Eu8 {
+                true -> check_trail(win, is_last, lead),
+                false -> unit_error(1u64, ISO_STATE_JIS0208, false)
+            }
+
+            machine check_trail(
+                win: Window4,
+                is_last: bool8,
+                lead: u8
+            ) -> DecodeUnit
+                requires win.length >= 1u64 && win.length <= 4u64
+                requires lead >= 0x21u8 && lead <= 0x7Eu8
+                reaches none
+            {
+                transition win.length < 2u64 {
+                    true -> unit_eof_or_more(is_last, 1u64, ISO_STATE_JIS0208, false),
+                    false -> verify_trail(lead, win.bytes[1u64])
+                }
+            }
+
+            machine verify_trail(
+                lead: u8,
+                trail: u8
+            ) -> DecodeUnit
+                requires lead >= 0x21u8 && lead <= 0x7Eu8
+                reaches none
+            {
+                let bad_step: u64 = match trail == 0x1Bu8 {
+                    true -> 1u64,
+                    false -> 2u64
+                };
+                transition trail >= 0x21u8 && trail <= 0x7Eu8 {
+                    true -> lookup_jis(lead, trail),
+                    false -> unit_error(bad_step, ISO_STATE_JIS0208, false)
+                }
+            }
+
+            machine lookup_jis(
+                lead: u8,
+                trail: u8
+            ) -> DecodeUnit
+                requires lead >= 0x21u8 && lead <= 0x7Eu8 && trail >= 0x21u8 && trail <= 0x7Eu8
+                reaches none
+            {
+                let pointer: u64 = (((lead - 0x21u8) as u64) * 94u64) + ((trail - 0x21u8) as u64);
+                let scalar: u32 = |jis0208_table|::jis0208_decode_pointer(pointer);
+                transition scalar != 0u32 {
+                    true -> unit_scalar(2u64, scalar, ISO_STATE_JIS0208, false),
+                    false -> unit_error(2u64, ISO_STATE_JIS0208, false)
+                }
+            }
+        }
+    }
+}
+
+machine decode_unit_gb18030(
+    win: Window4,
+    is_last: bool8
+) -> DecodeUnit
+    requires win.length >= 1u64 && win.length <= 4u64
+    reaches none
+{
+    let b0: u8 = win.bytes[0u64];
+    transition {
+        b0 <= 0x7Fu8 -> unit_scalar(1u64, b0 as u32, ISO_STATE_ASCII, false),
+        b0 == 0x80u8 -> unit_scalar(1u64, 0x20ACu32, ISO_STATE_ASCII, false),
+        b0 >= 0x81u8 && b0 <= 0xFEu8 -> check_second(win, is_last, b0),
+        _ -> unit_error(1u64, ISO_STATE_ASCII, false)
+    }
+
+    machine check_second(
+        win: Window4,
+        is_last: bool8,
+        b0: u8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        requires b0 >= 0x81u8 && b0 <= 0xFEu8
+        reaches none
+    {
+        transition win.length < 2u64 {
+            true -> unit_eof_or_more(is_last, 1u64, ISO_STATE_ASCII, false),
+            false -> classify_second(win, is_last, b0, win.bytes[1u64])
+        }
+
+        machine classify_second(
+            win: Window4,
+            is_last: bool8,
+            b0: u8,
+            b1: u8
+        ) -> DecodeUnit
+            requires win.length >= 2u64 && win.length <= 4u64
+            requires b0 >= 0x81u8 && b0 <= 0xFEu8
+            reaches none
+        {
+            let bad_step: u64 = match b1 <= 0x7Fu8 {
+                true -> 1u64,
+                false -> 2u64
+            };
+            transition {
+                b1 >= 0x30u8 && b1 <= 0x39u8 -> check_quad(win, is_last, b0, b1),
+                (b1 >= 0x40u8 && b1 <= 0x7Eu8) || (b1 >= 0x80u8 && b1 <= 0xFEu8) -> lookup_pair(b0, b1, bad_step),
+                _ -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+
+        machine lookup_pair(
+            b0: u8,
+            b1: u8,
+            bad_step: u64
+        ) -> DecodeUnit
+            requires b0 >= 0x81u8 && b0 <= 0xFEu8
+            requires (b1 >= 0x40u8 && b1 <= 0x7Eu8) || (b1 >= 0x80u8 && b1 <= 0xFEu8)
+            reaches none
+        {
+            let trail_offset: u64 = match b1 < 0x7Fu8 {
+                true -> (b1 - 0x40u8) as u64,
+                false -> (b1 - 0x41u8) as u64
+            };
+            let pointer: u64 = (((b0 - 0x81u8) as u64) * 190u64) + trail_offset;
+            let scalar: u32 = |gb18030_table|::gb18030_decode_pointer(pointer);
+            transition scalar != 0u32 {
+                true -> unit_scalar(2u64, scalar, ISO_STATE_ASCII, false),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+
+        machine check_quad(
+            win: Window4,
+            is_last: bool8,
+            b0: u8,
+            b1: u8
+        ) -> DecodeUnit
+            requires win.length >= 2u64 && win.length <= 4u64
+            requires b0 >= 0x81u8 && b0 <= 0xFEu8 && b1 >= 0x30u8 && b1 <= 0x39u8
+            reaches none
+        {
+            transition win.length < 3u64 {
+                true -> unit_eof_or_more(is_last, 2u64, ISO_STATE_ASCII, false),
+                false -> verify_third(win, is_last, b0, b1, win.bytes[2u64])
+            }
+        }
+
+        machine verify_third(
+            win: Window4,
+            is_last: bool8,
+            b0: u8,
+            b1: u8,
+            b2: u8
+        ) -> DecodeUnit
+            requires win.length >= 3u64 && win.length <= 4u64
+            requires b0 >= 0x81u8 && b0 <= 0xFEu8 && b1 >= 0x30u8 && b1 <= 0x39u8
+            reaches none
+        {
+            transition b2 < 0x81u8 || b2 > 0xFEu8 {
+                true -> unit_error(1u64, ISO_STATE_ASCII, false),
+                false -> check_fourth(win, is_last, b0, b1, b2)
+            }
+        }
+
+        machine check_fourth(
+            win: Window4,
+            is_last: bool8,
+            b0: u8,
+            b1: u8,
+            b2: u8
+        ) -> DecodeUnit
+            requires win.length >= 3u64 && win.length <= 4u64
+            requires b0 >= 0x81u8 && b0 <= 0xFEu8 && b1 >= 0x30u8 && b1 <= 0x39u8 && b2 >= 0x81u8 && b2 <= 0xFEu8
+            reaches none
+        {
+            transition win.length < 4u64 {
+                true -> unit_eof_or_more(is_last, 3u64, ISO_STATE_ASCII, false),
+                false -> finish_quad(b0, b1, b2, win.bytes[3u64])
+            }
+        }
+
+        machine finish_quad(
+            b0: u8,
+            b1: u8,
+            b2: u8,
+            b3: u8
+        ) -> DecodeUnit
+            requires b0 >= 0x81u8 && b0 <= 0xFEu8 && b1 >= 0x30u8 && b1 <= 0x39u8 && b2 >= 0x81u8 && b2 <= 0xFEu8
+            reaches none
+        {
+            transition b3 >= 0x30u8 && b3 <= 0x39u8 {
+                true -> lookup_quad(b0, b1, b2, b3),
+                false -> unit_error(1u64, ISO_STATE_ASCII, false)
+            }
+        }
+
+        machine lookup_quad(
+            b0: u8,
+            b1: u8,
+            b2: u8,
+            b3: u8
+        ) -> DecodeUnit
+            requires b0 >= 0x81u8 && b0 <= 0xFEu8 && b1 >= 0x30u8 && b1 <= 0x39u8
+            requires b2 >= 0x81u8 && b2 <= 0xFEu8 && b3 >= 0x30u8 && b3 <= 0x39u8
+            reaches none
+        {
+            let pointer: u32 = (((((b0 - 0x81u8) as u32) * 10u32) + ((b1 - 0x30u8) as u32)) * 1260u32) + (((b2 - 0x81u8) as u32) * 10u32) + ((b3 - 0x30u8) as u32);
+            let scalar: u32 = |gb18030_table|::gb18030_ranges_decode(pointer);
+            let valid: bool8 = |utf8_codec|::is_valid_unicode_scalar(scalar);
+            transition valid {
+                true -> unit_scalar(4u64, scalar, ISO_STATE_ASCII, false),
+                false -> unit_error(1u64, ISO_STATE_ASCII, false)
+            }
+        }
+    }
+}
+
+machine decode_unit_big5(
+    win: Window4,
+    is_last: bool8
+) -> DecodeUnit
+    requires win.length >= 1u64 && win.length <= 4u64
+    reaches none
+{
+    let b0: u8 = win.bytes[0u64];
+    transition {
+        b0 <= 0x7Fu8 -> unit_scalar(1u64, b0 as u32, ISO_STATE_ASCII, false),
+        b0 >= 0x81u8 && b0 <= 0xFEu8 -> check_pair(win, is_last, b0),
+        _ -> unit_error(1u64, ISO_STATE_ASCII, false)
+    }
+
+    machine check_pair(
+        win: Window4,
+        is_last: bool8,
+        lead: u8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        requires lead >= 0x81u8 && lead <= 0xFEu8
+        reaches none
+    {
+        transition win.length < 2u64 {
+            true -> unit_eof_or_more(is_last, 1u64, ISO_STATE_ASCII, false),
+            false -> decode_pair(lead, win.bytes[1u64])
+        }
+
+        machine decode_pair(
+            lead: u8,
+            trail: u8
+        ) -> DecodeUnit
+            requires lead >= 0x81u8 && lead <= 0xFEu8
+            reaches none
+        {
+            let bad_step: u64 = match trail <= 0x7Fu8 {
+                true -> 1u64,
+                false -> 2u64
+            };
+            transition (trail >= 0x40u8 && trail <= 0x7Eu8) || (trail >= 0xA1u8 && trail <= 0xFEu8) {
+                true -> lookup_pair(lead, trail, bad_step),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+
+        machine lookup_pair(
+            lead: u8,
+            trail: u8,
+            bad_step: u64
+        ) -> DecodeUnit
+            requires lead >= 0x81u8 && lead <= 0xFEu8
+            requires (trail >= 0x40u8 && trail <= 0x7Eu8) || (trail >= 0xA1u8 && trail <= 0xFEu8)
+            reaches none
+        {
+            let trail_offset: u64 = match trail < 0x7Fu8 {
+                true -> (trail - 0x40u8) as u64,
+                false -> (trail - 0x62u8) as u64
+            };
+            let pointer: u64 = (((lead - 0x81u8) as u64) * 157u64) + trail_offset;
+            transition pointer {
+                1133u64 -> unit_two_scalars(2u64, 0x00CAu32, 0x0304u32, ISO_STATE_ASCII, false),
+                1135u64 -> unit_two_scalars(2u64, 0x00CAu32, 0x030Cu32, ISO_STATE_ASCII, false),
+                1164u64 -> unit_two_scalars(2u64, 0x00EAu32, 0x0304u32, ISO_STATE_ASCII, false),
+                1166u64 -> unit_two_scalars(2u64, 0x00EAu32, 0x030Cu32, ISO_STATE_ASCII, false),
+                _ -> lookup_single(pointer, bad_step)
+            }
+        }
+
+        machine lookup_single(
+            pointer: u64,
+            bad_step: u64
+        ) -> DecodeUnit
+            reaches none
+        {
+            let scalar: u32 = |big5_table|::big5_decode_pointer(pointer);
+            transition scalar != 0u32 {
+                true -> unit_scalar(2u64, scalar, ISO_STATE_ASCII, false),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+    }
+}
+
+machine decode_unit_euc_kr(
+    win: Window4,
+    is_last: bool8
+) -> DecodeUnit
+    requires win.length >= 1u64 && win.length <= 4u64
+    reaches none
+{
+    let b0: u8 = win.bytes[0u64];
+    transition {
+        b0 <= 0x7Fu8 -> unit_scalar(1u64, b0 as u32, ISO_STATE_ASCII, false),
+        b0 >= 0x81u8 && b0 <= 0xFEu8 -> check_pair(win, is_last, b0),
+        _ -> unit_error(1u64, ISO_STATE_ASCII, false)
+    }
+
+    machine check_pair(
+        win: Window4,
+        is_last: bool8,
+        lead: u8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        requires lead >= 0x81u8 && lead <= 0xFEu8
+        reaches none
+    {
+        transition win.length < 2u64 {
+            true -> unit_eof_or_more(is_last, 1u64, ISO_STATE_ASCII, false),
+            false -> decode_pair(lead, win.bytes[1u64])
+        }
+
+        machine decode_pair(
+            lead: u8,
+            trail: u8
+        ) -> DecodeUnit
+            requires lead >= 0x81u8 && lead <= 0xFEu8
+            reaches none
+        {
+            let bad_step: u64 = match trail <= 0x7Fu8 {
+                true -> 1u64,
+                false -> 2u64
+            };
+            transition trail >= 0x41u8 && trail <= 0xFEu8 {
+                true -> lookup_pair(lead, trail, bad_step),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+
+        machine lookup_pair(
+            lead: u8,
+            trail: u8,
+            bad_step: u64
+        ) -> DecodeUnit
+            requires lead >= 0x81u8 && lead <= 0xFEu8 && trail >= 0x41u8 && trail <= 0xFEu8
+            reaches none
+        {
+            let pointer: u64 = (((lead - 0x81u8) as u64) * 190u64) + ((trail - 0x41u8) as u64);
+            let scalar: u32 = |euc_kr_table|::euc_kr_decode_pointer(pointer);
+            transition scalar != 0u32 {
+                true -> unit_scalar(2u64, scalar, ISO_STATE_ASCII, false),
+                false -> unit_error(bad_step, ISO_STATE_ASCII, false)
+            }
+        }
+    }
+}
+
+machine decode_unit_single_byte(
+    encoding: |encoding_domains|::EncodingId,
+    byte_value: u8
+) -> DecodeUnit
+    reaches none
+{
+    let one_byte: [u8; 1] = [byte_value];
+    mutable temp_utf8: [u8; 4];
+    let decoded: |encoding_domains|::TranscodeResult = |encoding_registry|::decode_to_utf8_by_encoding(
+        encoding,
+        @one_byte[..],
+        |encoding_domains|::TranscodeMode::Strict,
+        @mutable temp_utf8[..]
+    );
+    transition decoded {
+        |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> extract_scalar(@temp_utf8[..], written_length),
+        _ -> unit_error(1u64, ISO_STATE_ASCII, false)
+    }
+
+    machine extract_scalar(
+        utf8_buf: @[u8],
+        written_length: u64
+    ) -> DecodeUnit
+        reaches none
+    {
+        transition written_length <= utf8_buf.length {
+            true -> decode_buf(utf8_buf, written_length),
+            false -> unit_error(1u64, ISO_STATE_ASCII, false)
+        }
+
+        machine decode_buf(
+            utf8_buf: @[u8],
+            written_length: u64
+        ) -> DecodeUnit
+            requires written_length <= utf8_buf.length
+            reaches none
+        {
+            let res: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(@utf8_buf[0u64..written_length], 0u64);
+            transition res {
+                |utf8_codec|::DecodeScalarResult::Ok { scalar_value,.. } -> unit_scalar(1u64, scalar_value, ISO_STATE_ASCII, false),
+                _ -> unit_error(1u64, ISO_STATE_ASCII, false)
+            }
+        }
+    }
+}
+
+machine decode_one_unit(
+    encoding: |encoding_domains|::EncodingId,
+    win: Window4,
+    is_last: bool8,
+    iso_state: u8,
+    iso_output_flag: bool8
+) -> DecodeUnit
+    requires win.length >= 1u64 && win.length <= 4u64
+    reaches none
+{
+    let is_sb: bool8 = is_single_byte_encoding(encoding);
+    transition is_sb {
+        true -> decode_unit_single_byte(encoding, win.bytes[0u64]),
+        false -> dispatch_multibyte(encoding, win, is_last, iso_state, iso_output_flag)
+    }
+
+    machine dispatch_multibyte(
+        encoding: |encoding_domains|::EncodingId,
+        win: Window4,
+        is_last: bool8,
+        iso_state: u8,
+        iso_output_flag: bool8
+    ) -> DecodeUnit
+        requires win.length >= 1u64 && win.length <= 4u64
+        reaches none
+    {
+        transition encoding {
+            |encoding_domains|::EncodingId::Utf8 -> decode_unit_utf8(win, is_last),
+            |encoding_domains|::EncodingId::Utf16Le -> decode_unit_utf16(win, is_last, false),
+            |encoding_domains|::EncodingId::Utf16Be -> decode_unit_utf16(win, is_last, true),
+            |encoding_domains|::EncodingId::Utf32Le -> decode_unit_utf32(win, is_last, false),
+            |encoding_domains|::EncodingId::Utf32Be -> decode_unit_utf32(win, is_last, true),
+            |encoding_domains|::EncodingId::ShiftJis -> decode_unit_shift_jis(win, is_last),
+            |encoding_domains|::EncodingId::EucJp -> decode_unit_euc_jp(win, is_last),
+            |encoding_domains|::EncodingId::Iso2022Jp -> decode_unit_iso_2022_jp(win, is_last, iso_state, iso_output_flag),
+            |encoding_domains|::EncodingId::Gbk -> decode_unit_gb18030(win, is_last),
+            |encoding_domains|::EncodingId::Gb18030 -> decode_unit_gb18030(win, is_last),
+            |encoding_domains|::EncodingId::Big5 -> decode_unit_big5(win, is_last),
+            |encoding_domains|::EncodingId::EucKr -> decode_unit_euc_kr(win, is_last),
+            _ -> unit_error(1u64, ISO_STATE_ASCII, false)
+        }
+    }
+}
+
+// Helper: drain pending_out[off..len] into destination[written..], returning new written_length.
+machine drain_pending_out(
+    pending_out: [u8; 8],
+    pending_off: u8,
+    pending_len: u8,
+    destination: @mutable [u8],
+    written_length: u64
+) -> u64
+    requires written_length <= destination.length
+    ensures result >= written_length && result <= destination.length && result - written_length <= 8u64
+    reaches none
+{
+    let off: u64 = match pending_off <= 8u8 {
+        true -> pending_off as u64,
+        false -> 8u64
+    };
+    let len: u64 = match pending_len <= 8u8 {
+        true -> pending_len as u64,
+        false -> 8u64
+    };
+    transition off < len {
+        true -> copy_avail(pending_out, off, len - off, destination, written_length),
+        false -> written_length
+    }
+
+    machine copy_avail(
+        pending_out: [u8; 8],
+        off: u64,
+        avail: u64,
+        destination: @mutable [u8],
+        written_length: u64
+    ) -> u64
+        requires off < 8u64 && avail > 0u64 && avail <= 8u64 - off && written_length <= destination.length
+        ensures result >= written_length && result <= destination.length && result - written_length <= 8u64
+        reaches none
+    {
+        let room: u64 = destination.length - written_length;
+        let to_copy: u64 = match avail <= room {
+            true -> avail,
+            false -> room
+        };
+        transition to_copy > 0u64 && to_copy <= avail && to_copy <= room {
+            true -> do_copy(pending_out, off, to_copy, destination, written_length),
+            false -> written_length
+        }
+
+        machine do_copy(
+            pending_out: [u8; 8],
+            off: u64,
+            to_copy: u64,
+            destination: @mutable [u8],
+            written_length: u64
+        ) -> u64
+            requires off < 8u64 && to_copy > 0u64 && to_copy <= 8u64 - off
+            requires written_length <= destination.length && to_copy <= destination.length - written_length
+            ensures result >= written_length && result <= destination.length && result - written_length <= 8u64
+            reaches none
+        {
+            _ = |slice_ops|::copy_bytes_range(@pending_out[..], destination, off, written_length, to_copy);
+            written_length + to_copy
+        }
+    }
+}
+
+machine shift_pending_left(
+    pending: @mutable [u8; 4],
+    current_len: u8,
+    consumed: u64
+) -> u8
+    reaches none
+{
+    let len: u64 = match current_len <= 4u8 {
+        true -> current_len as u64,
+        false -> 4u64
+    };
+    transition consumed < len {
+        true -> do_shift(pending, len, consumed),
+        false -> 0u8
+    }
+
+    machine do_shift(
+        pending: @mutable [u8; 4],
+        len: u64,
+        consumed: u64
+    ) -> u8
+        requires len <= 4u64 && consumed < len
+        reaches none
+    {
+        let remain: u64 = len - consumed;
+        let n0: u8 = pending[consumed];
+        let n1: u8 = match consumed + 1u64 < 4u64 {
+            true -> pending[consumed + 1u64],
+            false -> 0u8
+        };
+        let n2: u8 = match consumed + 2u64 < 4u64 {
+            true -> pending[consumed + 2u64],
+            false -> 0u8
+        };
+        pending[0u64] = n0;
+        pending[1u64] = n1;
+        pending[2u64] = n2;
+        pending[3u64] = 0u8;
+        remain as u8
+    }
+}
+
+machine append_input_to_pending(
+    pending: @mutable [u8; 4],
+    current_len: u8,
+    input: @[u8],
+    input_offset: u64
+) -> u8
+    requires input_offset <= input.length
+    reaches none
+{
+    let start_len: u64 = match current_len <= 4u8 {
+        true -> current_len as u64,
+        false -> 4u64
+    };
+    copy_loop(pending, start_len, input, input_offset)
+
+    machine copy_loop(
+        pending: @mutable [u8; 4],
+        pos: u64,
+        input: @[u8],
+        offset: u64
+    ) -> u8
+        requires pos <= 4u64 && offset <= input.length
+        reaches none
+        terminates by 4u64 - pos
+    {
+        transition pos < 4u64 && offset < input.length {
+            true -> step_copy(pending, pos, input, offset),
+            false -> pos as u8
+        }
+
+        machine step_copy(
+            pending: @mutable [u8; 4],
+            pos: u64,
+            input: @[u8],
+            offset: u64
+        ) -> u8
+            requires pos < 4u64 && offset < input.length
+            reaches none
+            terminates by 4u64 - pos
+        {
+            pending[pos] = input[offset];
+            copy_loop(pending, pos + 1u64, input, offset + 1u64)
+        }
+    }
+}
+
+data EmitOutcome [copy] {
+    next_written: u64;
+    output_full: bool8;
+    pending_out: [u8; 8];
+    pending_off: u8;
+    pending_len: u8;
+}
+
+// Non-recursive helper: write `tmp[0..tmp_len]` into `output[written_length..]`, returning remainder in EmitOutcome.
+machine write_small_chunk(
+    tmp: [u8; 8],
+    tmp_len: u64,
+    output: @mutable [u8],
+    written_length: u64
+) -> EmitOutcome
+    requires tmp_len <= 8u64 && written_length <= output.length
+    ensures result.next_written >= written_length && result.next_written <= output.length
+    reaches none
+{
+    let room: u64 = output.length - written_length;
+    let to_copy: u64 = match tmp_len <= room {
+        true -> tmp_len,
+        false -> room
+    };
+    do_write(tmp, tmp_len, to_copy, output, written_length)
+
+    machine do_write(
+        tmp: [u8; 8],
+        tmp_len: u64,
+        to_copy: u64,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> EmitOutcome
+        requires tmp_len <= 8u64 && to_copy <= tmp_len && written_length <= output.length && to_copy <= output.length - written_length
+        ensures result.next_written >= written_length && result.next_written <= output.length
+        reaches none
+    {
+        _ = |slice_ops|::copy_bytes_range(@tmp[..], output, 0u64, written_length, to_copy);
+        let next_written: u64 = written_length + to_copy;
+        let full: bool8 = to_copy < tmp_len;
+        let off: u8 = match full {
+            true -> to_copy as u8,
+            false -> 0u8
+        };
+        let len: u8 = match full {
+            true -> tmp_len as u8,
+            false -> 0u8
+        };
+        EmitOutcome {
+            next_written: next_written,
+            output_full: full,
+            pending_out: tmp,
+            pending_off: off,
+            pending_len: len
+        }
+    }
+}
+
+machine emit_decode_unit(
+    unit: DecodeUnit,
+    output: @mutable [u8],
+    written_length: u64
+) -> EmitOutcome
+    requires written_length <= output.length
+    ensures result.next_written >= written_length && result.next_written <= output.length
+    reaches none
+{
+    transition unit.kind {
+        3u8 ->
+            EmitOutcome {
+                next_written: written_length,
+                output_full: false,
+                pending_out: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                pending_off: 0u8,
+                pending_len: 0u8
+            },
+        2u8 -> emit_two(unit.scalar_one, unit.scalar_two, output, written_length),
+        4u8 -> emit_one(|utf8_codec|::UNICODE_REPLACEMENT_SCALAR, output, written_length),
+        _ -> emit_one(unit.scalar_one, output, written_length)
+    }
+
+    machine emit_one(
+        scalar_value: u32,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> EmitOutcome
+        requires written_length <= output.length
+        ensures result.next_written >= written_length && result.next_written <= output.length
+        reaches none
+    {
+        mutable tmp: [u8; 8];
+        let enc: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(scalar_value, @mutable tmp[0u64..4u64]);
+        let enc_len: u64 = match enc {
+            |utf8_codec|::EncodeScalarResult::Ok { length } ->
+                match length <= 4u64 {
+                    true -> length,
+                    false -> 0u64
+                },
+            _ -> 0u64
+        };
+        write_small_chunk(tmp, enc_len, output, written_length)
+    }
+
+    machine emit_two(
+        first_scalar: u32,
+        second_scalar: u32,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> EmitOutcome
+        requires written_length <= output.length
+        ensures result.next_written >= written_length && result.next_written <= output.length
+        reaches none
+    {
+        mutable tmp: [u8; 8];
+        let enc1: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(first_scalar, @mutable tmp[0u64..4u64]);
+        let len1: u64 = match enc1 {
+            |utf8_codec|::EncodeScalarResult::Ok { length } ->
+                match length <= 4u64 {
+                    true -> length,
+                    false -> 0u64
+                },
+            _ -> 0u64
+        };
+        let enc2: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(second_scalar, @mutable tmp[len1..8u64]);
+        let len2: u64 = match enc2 {
+            |utf8_codec|::EncodeScalarResult::Ok { length } ->
+                match length <= 8u64 - len1 {
+                    true -> length,
+                    false -> 0u64
+                },
+            _ -> 0u64
+        };
+        write_small_chunk(tmp, len1 + len2, output, written_length)
+    }
+}
+
+// =========================================================================
+// Public streaming decoder: decode_chunk (all 44 encodings -> UTF-8)
+// =========================================================================
+public machine decode_chunk(
+    decoder: @mutable StreamDecoder,
+    input: @[u8],
+    is_last: bool8,
+    mode: |encoding_domains|::TranscodeMode,
+    output: @mutable [u8]
+) -> StreamStep
+    reaches none
+{
+    // Step 0: drain any previously buffered UTF-8 bytes from a prior OutputFull.
+    let drained_written: u64 = drain_pending_out(decoder.pending_out, decoder.pending_out_off, decoder.pending_out_len, output, 0u64);
+    let new_off_u64: u64 = (decoder.pending_out_off as u64) + drained_written;
+    let clamped_off: u8 = match new_off_u64 <= 8u64 {
+        true -> new_off_u64 as u8,
+        false -> 8u8
+    };
+    decoder.pending_out_off = clamped_off;
+    transition clamped_off < decoder.pending_out_len {
+        true -> StreamStep {
+                bytes_read: 0u64,
+                bytes_written: drained_written,
+                status: StreamStatus::OutputFull,
+                had_replacements: false
+            },
+        false -> reset_and_run(decoder, input, is_last, mode, output, drained_written)
+    }
+
+    machine reset_and_run(
+        decoder: @mutable StreamDecoder,
+        input: @[u8],
+        is_last: bool8,
+        mode: |encoding_domains|::TranscodeMode,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> StreamStep
+        requires written_length <= output.length
+        reaches none
+    {
+        decoder.pending_out_off = 0u8;
+        decoder.pending_out_len = 0u8;
+        let clamped_pending: u64 = match decoder.pending_in_len <= 4u8 {
+            true -> decoder.pending_in_len as u64,
+            false -> 4u64
+        };
+        let is_replacement: bool8 = decoder.encoding in |encoding_domains|::EncodingId::Replacement;
+        transition is_replacement {
+            true -> handle_replacement(decoder, input, mode, output, written_length),
+            false -> drain_pending_loop(decoder, input, 0u64, clamped_pending, is_last, mode, output, written_length, false)
+        }
+    }
+
+    machine handle_replacement(
+        decoder: @mutable StreamDecoder,
+        input: @[u8],
+        mode: |encoding_domains|::TranscodeMode,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> StreamStep
+        requires written_length <= output.length
+        reaches none
+    {
+        transition {
+            input.length == 0u64 -> StreamStep {
+                    bytes_read: 0u64,
+                    bytes_written: written_length,
+                    status: StreamStatus::InputEmpty,
+                    had_replacements: false
+                },
+            decoder.replacement_errored ->
+                StreamStep {
+                    bytes_read: input.length,
+                    bytes_written: written_length,
+                    status: StreamStatus::InputEmpty,
+                    had_replacements: false
+                },
+            _ -> emit_replacement_once(decoder, input, mode, output, written_length)
+        }
+
+        machine emit_replacement_once(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64
+        ) -> StreamStep
+            requires input.length > 0u64 && written_length <= output.length
+            reaches none
+        {
+            transition mode {
+                |encoding_domains|::TranscodeMode::Strict ->
+                    StreamStep {
+                        bytes_read: 0u64,
+                        bytes_written: written_length,
+                        status: StreamStatus::InvalidInput,
+                        had_replacements: false
+                    },
+                |encoding_domains|::TranscodeMode::Lossy -> queue_replacement_fffd(decoder, input, output, written_length)
+            }
+        }
+
+        machine queue_replacement_fffd(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            output: @mutable [u8],
+            written_length: u64
+        ) -> StreamStep
+            requires input.length > 0u64 && written_length <= output.length
+            reaches none
+        {
+            decoder.replacement_errored = true;
+            let fffd: [u8; 8] = [0xEFu8, 0xBFu8, 0xBDu8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let outcome: EmitOutcome = write_small_chunk(fffd, 3u64, output, written_length);
+            decoder.pending_out = outcome.pending_out;
+            decoder.pending_out_off = outcome.pending_off;
+            decoder.pending_out_len = outcome.pending_len;
+            let status: StreamStatus = match outcome.output_full {
+                true -> StreamStatus::OutputFull,
+                false -> StreamStatus::InputEmpty
+            };
+            StreamStep {
+                bytes_read: input.length,
+                bytes_written: outcome.next_written,
+                status: status,
+                had_replacements: true
+            }
+        }
+    }
+
+    // Phase A: drain the 1..4 buffered pending_in bytes (terminates by pending_len).
+    machine drain_pending_loop(
+        decoder: @mutable StreamDecoder,
+        input: @[u8],
+        input_offset: u64,
+        pending_len: u64,
+        is_last: bool8,
+        mode: |encoding_domains|::TranscodeMode,
+        output: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> StreamStep
+        requires input_offset <= input.length && pending_len <= 4u64 && written_length <= output.length
+        reaches none
+        terminates by pending_len
+    {
+        transition pending_len == 0u64 {
+            true -> main_decode_loop(decoder, input, input_offset, is_last, mode, output, written_length, had_replacements),
+            false -> step_pending(decoder, input, input_offset, pending_len, is_last, mode, output, written_length, had_replacements)
+        }
+
+        machine step_pending(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            input_offset: u64,
+            pending_len: u64,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset <= input.length && pending_len >= 1u64 && pending_len <= 4u64 && written_length <= output.length
+            reaches none
+            terminates by pending_len
+        {
+            let win: Window4 = build_window4(@decoder.pending_in, pending_len as u8, input, input_offset);
+            transition win.length >= 1u64 && win.length <= 4u64 && (win.length <= pending_len || win.length - pending_len <= input.length - input_offset) {
+                true -> run_pending_unit(decoder, input, input_offset, pending_len, win, is_last, mode, output, written_length, had_replacements),
+                false ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::InputEmpty,
+                        had_replacements: had_replacements
+                    }
+            }
+        }
+
+        machine run_pending_unit(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            input_offset: u64,
+            pending_len: u64,
+            win: Window4,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset <= input.length && pending_len >= 1u64 && pending_len <= 4u64 && written_length <= output.length
+            requires win.length >= 1u64 && win.length <= 4u64 && (win.length <= pending_len || win.length - pending_len <= input.length - input_offset)
+            reaches none
+            terminates by pending_len
+        {
+            let unit: DecodeUnit = decode_one_unit(decoder.encoding, win, is_last, decoder.iso_state, decoder.iso_output_flag);
+            transition {
+                unit.kind == 0u8 -> stash_pending(decoder, input, input_offset, pending_len, written_length, had_replacements),
+                unit.kind == 4u8 && (mode in |encoding_domains|::TranscodeMode::Strict) ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::InvalidInput,
+                        had_replacements: had_replacements
+                    },
+                unit.kind != 3u8 && written_length == output.length ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::OutputFull,
+                        had_replacements: had_replacements
+                    },
+                _ -> commit_pending(decoder, input, input_offset, pending_len, win.length, unit, is_last, mode, output, written_length, had_replacements)
+            }
+        }
+
+        machine stash_pending(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            input_offset: u64,
+            pending_len: u64,
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset <= input.length && pending_len <= 4u64
+            reaches none
+        {
+            let new_len: u8 = append_input_to_pending(@mutable decoder.pending_in, pending_len as u8, input, input_offset);
+            decoder.pending_in_len = new_len;
+            StreamStep {
+                bytes_read: input.length,
+                bytes_written: written_length,
+                status: StreamStatus::InputEmpty,
+                had_replacements: had_replacements
+            }
+        }
+
+        machine commit_pending(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            input_offset: u64,
+            pending_len: u64,
+            win_len: u64,
+            unit: DecodeUnit,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset <= input.length && pending_len >= 1u64 && pending_len <= 4u64 && written_length <= output.length
+            requires win_len >= 1u64 && win_len <= 4u64 && (win_len <= pending_len || win_len - pending_len <= input.length - input_offset)
+            reaches none
+            terminates by pending_len
+        {
+            let step: u64 = match unit.consumed >= 1u64 && unit.consumed <= win_len {
+                true -> unit.consumed,
+                false -> 1u64
+            };
+            let next_pending_u8: u8 = shift_pending_left(@mutable decoder.pending_in, pending_len as u8, step);
+            let next_pending: u64 = match step < pending_len {
+                true -> pending_len - step,
+                false -> 0u64
+            };
+            let from_input: u64 = match step > pending_len {
+                true -> step - pending_len,
+                false -> 0u64
+            };
+            decoder.pending_in_len = next_pending_u8;
+            decoder.iso_state = unit.next_iso_state;
+            decoder.iso_output_flag = unit.next_iso_output_flag;
+            let next_input_offset: u64 = input_offset + from_input;
+            let next_replaced: bool8 = had_replacements || (unit.kind == 4u8);
+            let outcome: EmitOutcome = emit_decode_unit(unit, output, written_length);
+            decoder.pending_out = outcome.pending_out;
+            decoder.pending_out_off = outcome.pending_off;
+            decoder.pending_out_len = outcome.pending_len;
+            transition outcome.output_full {
+                true ->
+                    StreamStep {
+                        bytes_read: next_input_offset,
+                        bytes_written: outcome.next_written,
+                        status: StreamStatus::OutputFull,
+                        had_replacements: next_replaced
+                    },
+                false -> drain_pending_loop(decoder, input, next_input_offset, next_pending, is_last, mode, output, outcome.next_written, next_replaced)
+            }
+        }
+    }
+
+    // Phase B: main loop with pending_in_len == 0 (terminates by input.length - input_offset).
+    machine main_decode_loop(
+        decoder: @mutable StreamDecoder,
+        input: @[u8],
+        input_offset: u64,
+        is_last: bool8,
+        mode: |encoding_domains|::TranscodeMode,
+        output: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> StreamStep
+        requires input_offset <= input.length && written_length <= output.length
+        reaches none
+        terminates by input.length - input_offset
+    {
+        transition input_offset == input.length {
+            true -> StreamStep {
+                    bytes_read: input_offset,
+                    bytes_written: written_length,
+                    status: StreamStatus::InputEmpty,
+                    had_replacements: had_replacements
+                },
+            false -> try_ascii_or_unit(decoder, input, input_offset, is_last, mode, output, written_length, had_replacements)
+        }
+
+        machine try_ascii_or_unit(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            input_offset: u64,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && written_length <= output.length
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let ascii_compat: bool8 = is_ascii_compatible_encoding(decoder.encoding);
+            transition ascii_compat {
+                true -> bulk_ascii_step(decoder, input, input_offset, is_last, mode, output, written_length, had_replacements),
+                false -> main_unit_step(decoder, input, input_offset, is_last, mode, output, written_length, had_replacements)
+            }
+        }
+
+        machine bulk_ascii_step(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            input_offset: u64,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && written_length <= output.length
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let non_ascii_offset: u64 = |simd_scan|::first_non_ascii(input, input_offset);
+            let ascii_run: u64 = non_ascii_offset - input_offset;
+            transition ascii_run == 0u64 {
+                true -> main_unit_step(decoder, input, input_offset, is_last, mode, output, written_length, had_replacements),
+                false -> copy_ascii_chunk(decoder, input, input_offset, ascii_run, is_last, mode, output, written_length, had_replacements)
+            }
+        }
+
+        machine copy_ascii_chunk(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            input_offset: u64,
+            ascii_run: u64,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && ascii_run > 0u64 && ascii_run <= input.length - input_offset
+            requires written_length <= output.length
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let room: u64 = output.length - written_length;
+            transition room == 0u64 {
+                true ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::OutputFull,
+                        had_replacements: had_replacements
+                    },
+                false -> commit_ascii(decoder, input, input_offset, ascii_run, room, is_last, mode, output, written_length, had_replacements)
+            }
+        }
+
+        machine commit_ascii(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            input_offset: u64,
+            ascii_run: u64,
+            room: u64,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && ascii_run > 0u64 && ascii_run <= input.length - input_offset
+            requires written_length <= output.length && room > 0u64 && room == output.length - written_length
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let to_copy: u64 = match ascii_run <= room {
+                true -> ascii_run,
+                false -> room
+            };
+            _ = |slice_ops|::copy_bytes_range(input, output, input_offset, written_length, to_copy);
+            let next_in: u64 = input_offset + to_copy;
+            let next_out: u64 = written_length + to_copy;
+            transition to_copy < ascii_run {
+                true -> StreamStep {
+                        bytes_read: next_in,
+                        bytes_written: next_out,
+                        status: StreamStatus::OutputFull,
+                        had_replacements: had_replacements
+                    },
+                false -> main_decode_loop(decoder, input, next_in, is_last, mode, output, next_out, had_replacements)
+            }
+        }
+
+        machine main_unit_step(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            input_offset: u64,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && written_length <= output.length
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let win: Window4 = build_window4(@decoder.pending_in, 0u8, input, input_offset);
+            transition win.length >= 1u64 && win.length <= 4u64 && win.length <= input.length - input_offset {
+                true -> run_main_unit(decoder, input, input_offset, win, is_last, mode, output, written_length, had_replacements),
+                false ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::InputEmpty,
+                        had_replacements: had_replacements
+                    }
+            }
+        }
+
+        machine run_main_unit(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            input_offset: u64,
+            win: Window4,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && written_length <= output.length
+            requires win.length >= 1u64 && win.length <= 4u64 && win.length <= input.length - input_offset
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let unit: DecodeUnit = decode_one_unit(decoder.encoding, win, is_last, decoder.iso_state, decoder.iso_output_flag);
+            transition {
+                unit.kind == 0u8 -> stash_main(decoder, input, input_offset, written_length, had_replacements),
+                unit.kind == 4u8 && (mode in |encoding_domains|::TranscodeMode::Strict) ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::InvalidInput,
+                        had_replacements: had_replacements
+                    },
+                unit.kind != 3u8 && written_length == output.length ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::OutputFull,
+                        had_replacements: had_replacements
+                    },
+                _ -> commit_main_unit(decoder, input, input_offset, win.length, unit, is_last, mode, output, written_length, had_replacements)
+            }
+        }
+
+        machine stash_main(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            input_offset: u64,
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset <= input.length
+            reaches none
+        {
+            let new_len: u8 = append_input_to_pending(@mutable decoder.pending_in, 0u8, input, input_offset);
+            decoder.pending_in_len = new_len;
+            StreamStep {
+                bytes_read: input.length,
+                bytes_written: written_length,
+                status: StreamStatus::InputEmpty,
+                had_replacements: had_replacements
+            }
+        }
+
+        machine commit_main_unit(
+            decoder: @mutable StreamDecoder,
+            input: @[u8],
+            input_offset: u64,
+            win_len: u64,
+            unit: DecodeUnit,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && written_length <= output.length
+            requires win_len >= 1u64 && win_len <= 4u64 && win_len <= input.length - input_offset
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let step: u64 = match unit.consumed >= 1u64 && unit.consumed <= win_len {
+                true -> unit.consumed,
+                false -> 1u64
+            };
+            decoder.iso_state = unit.next_iso_state;
+            decoder.iso_output_flag = unit.next_iso_output_flag;
+            let next_input_offset: u64 = input_offset + step;
+            let next_replaced: bool8 = had_replacements || (unit.kind == 4u8);
+            let outcome: EmitOutcome = emit_decode_unit(unit, output, written_length);
+            decoder.pending_out = outcome.pending_out;
+            decoder.pending_out_off = outcome.pending_off;
+            decoder.pending_out_len = outcome.pending_len;
+            transition outcome.output_full {
+                true ->
+                    StreamStep {
+                        bytes_read: next_input_offset,
+                        bytes_written: outcome.next_written,
+                        status: StreamStatus::OutputFull,
+                        had_replacements: next_replaced
+                    },
+                false -> main_decode_loop(decoder, input, next_input_offset, is_last, mode, output, outcome.next_written, next_replaced)
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Public streaming encoder: encode_chunk (UTF-8 -> all 44 encodings)
+// =========================================================================
+data EncodeOut [copy] {
+    bytes: [u8; 8];
+    length: u64;
+    next_iso_state: u8;
+    replaced: bool8;
+    invalid: bool8;
+}
+
+machine encode_scalar_iso_2022_jp(
+    scalar: u32,
+    current_state: u8,
+    mode: |encoding_domains|::TranscodeMode
+) -> EncodeOut
+    reaches none
+{
+    transition scalar <= 0x7Fu32 && scalar != 0x0Eu32 && scalar != 0x0Fu32 && scalar != 0x1Bu32 {
+        true -> emit_ascii(scalar as u8, current_state),
+        false -> check_roman_or_jis(scalar, current_state, mode)
+    }
+
+    machine emit_ascii(
+        byte_val: u8,
+        current_state: u8
+    ) -> EncodeOut
+        reaches none
+    {
+        transition current_state == ISO_STATE_ASCII {
+            true ->
+                EncodeOut {
+                    bytes: [byte_val, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                    length: 1u64,
+                    next_iso_state: ISO_STATE_ASCII,
+                    replaced: false,
+                    invalid: false
+                },
+            false ->
+                EncodeOut {
+                    bytes: [0x1Bu8, 0x28u8, 0x42u8, byte_val, 0u8, 0u8, 0u8, 0u8],
+                    length: 4u64,
+                    next_iso_state: ISO_STATE_ASCII,
+                    replaced: false,
+                    invalid: false
+                }
+        }
+    }
+
+    machine check_roman_or_jis(
+        scalar: u32,
+        current_state: u8,
+        mode: |encoding_domains|::TranscodeMode
+    ) -> EncodeOut
+        reaches none
+    {
+        transition scalar == 0x00A5u32 || scalar == 0x203Eu32 {
+            true -> emit_roman(scalar, current_state),
+            false -> check_jis0208(scalar, current_state, mode)
+        }
+    }
+
+    machine emit_roman(
+        scalar: u32,
+        current_state: u8
+    ) -> EncodeOut
+        reaches none
+    {
+        let byte_val: u8 = match scalar == 0x00A5u32 {
+            true -> 0x5Cu8,
+            false -> 0x7Eu8
+        };
+        transition current_state == ISO_STATE_ROMAN {
+            true ->
+                EncodeOut {
+                    bytes: [byte_val, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                    length: 1u64,
+                    next_iso_state: ISO_STATE_ROMAN,
+                    replaced: false,
+                    invalid: false
+                },
+            false ->
+                EncodeOut {
+                    bytes: [0x1Bu8, 0x28u8, 0x4Au8, byte_val, 0u8, 0u8, 0u8, 0u8],
+                    length: 4u64,
+                    next_iso_state: ISO_STATE_ROMAN,
+                    replaced: false,
+                    invalid: false
+                }
+        }
+    }
+
+    machine check_jis0208(
+        scalar: u32,
+        current_state: u8,
+        mode: |encoding_domains|::TranscodeMode
+    ) -> EncodeOut
+        reaches none
+    {
+        let mapped: u32 = match scalar == 0x2212u32 {
+            true -> 0xFF0Du32,
+            false -> scalar
+        };
+        let pointer: u32 = |jis0208_table|::jis0208_encode_scalar(mapped);
+        transition pointer < 8836u32 {
+            true -> emit_jis(pointer, current_state),
+            false -> handle_unmappable(current_state, mode)
+        }
+    }
+
+    machine emit_jis(
+        pointer: u32,
+        current_state: u8
+    ) -> EncodeOut
+        requires pointer < 8836u32
+        reaches none
+    {
+        let lead: u8 = ((pointer / 94u32) + 0x21u32) as u8;
+        let trail: u8 = ((pointer % 94u32) + 0x21u32) as u8;
+        transition current_state == ISO_STATE_JIS0208 {
+            true ->
+                EncodeOut {
+                    bytes: [lead, trail, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                    length: 2u64,
+                    next_iso_state: ISO_STATE_JIS0208,
+                    replaced: false,
+                    invalid: false
+                },
+            false ->
+                EncodeOut {
+                    bytes: [0x1Bu8, 0x24u8, 0x42u8, lead, trail, 0u8, 0u8, 0u8],
+                    length: 5u64,
+                    next_iso_state: ISO_STATE_JIS0208,
+                    replaced: false,
+                    invalid: false
+                }
+        }
+    }
+
+    machine handle_unmappable(
+        current_state: u8,
+        mode: |encoding_domains|::TranscodeMode
+    ) -> EncodeOut
+        reaches none
+    {
+        transition mode {
+            |encoding_domains|::TranscodeMode::Strict ->
+                EncodeOut {
+                    bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                    length: 0u64,
+                    next_iso_state: current_state,
+                    replaced: false,
+                    invalid: true
+                },
+            |encoding_domains|::TranscodeMode::Lossy -> emit_lossy_q(current_state)
+        }
+    }
+
+    machine emit_lossy_q(
+        current_state: u8
+    ) -> EncodeOut
+        reaches none
+    {
+        transition current_state == ISO_STATE_ASCII {
+            true ->
+                EncodeOut {
+                    bytes: [REPLACEMENT_ASCII_BYTE, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                    length: 1u64,
+                    next_iso_state: ISO_STATE_ASCII,
+                    replaced: true,
+                    invalid: false
+                },
+            false ->
+                EncodeOut {
+                    bytes: [
+                        0x1Bu8,
+                        0x28u8,
+                        0x42u8,
+                        REPLACEMENT_ASCII_BYTE,
+                        0u8,
+                        0u8,
+                        0u8,
+                        0u8
+                    ],
+                    length: 4u64,
+                    next_iso_state: ISO_STATE_ASCII,
+                    replaced: true,
+                    invalid: false
+                }
+        }
+    }
+}
+
+machine encode_one_scalar(
+    encoding: |encoding_domains|::EncodingId,
+    scalar: u32,
+    iso_state: u8,
+    mode: |encoding_domains|::TranscodeMode
+) -> EncodeOut
+    reaches none
+{
+    let is_iso: bool8 = encoding in |encoding_domains|::EncodingId::Iso2022Jp;
+    transition is_iso {
+        true -> encode_scalar_iso_2022_jp(scalar, iso_state, mode),
+        false -> encode_stateless(encoding, scalar, mode)
+    }
+
+    machine encode_stateless(
+        encoding: |encoding_domains|::EncodingId,
+        scalar: u32,
+        mode: |encoding_domains|::TranscodeMode
+    ) -> EncodeOut
+        reaches none
+    {
+        mutable utf8_in: [u8; 4];
+        mutable out_buf: [u8; 8];
+        let enc_u8: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(scalar, @mutable utf8_in[..]);
+        transition enc_u8 {
+            |utf8_codec|::EncodeScalarResult::Ok { length } -> run_registry_encode(encoding, @utf8_in[..], length, mode, @mutable out_buf),
+            _ -> EncodeOut {
+                    bytes: out_buf,
+                    length: 0u64,
+                    next_iso_state: ISO_STATE_ASCII,
+                    replaced: false,
+                    invalid: true
+                }
+        }
+    }
+
+    machine run_registry_encode(
+        encoding: |encoding_domains|::EncodingId,
+        utf8_in: @[u8],
+        in_len: u64,
+        mode: |encoding_domains|::TranscodeMode,
+        out_buf: @mutable [u8; 8]
+    ) -> EncodeOut
+        reaches none
+    {
+        transition in_len > 0u64 && in_len <= utf8_in.length {
+            true -> do_encode(encoding, utf8_in, in_len, mode, out_buf),
+            false -> EncodeOut {
+                    bytes: $out_buf,
+                    length: 0u64,
+                    next_iso_state: ISO_STATE_ASCII,
+                    replaced: false,
+                    invalid: true
+                }
+        }
+
+        machine do_encode(
+            encoding: |encoding_domains|::EncodingId,
+            utf8_in: @[u8],
+            in_len: u64,
+            mode: |encoding_domains|::TranscodeMode,
+            out_buf: @mutable [u8; 8]
+        ) -> EncodeOut
+            requires in_len > 0u64 && in_len <= utf8_in.length
+            reaches none
+        {
+            let res: |encoding_domains|::TranscodeResult = |encoding_registry|::encode_from_utf8_by_encoding(
+                encoding,
+                @utf8_in[0u64..in_len],
+                mode,
+                @mutable out_buf[..]
+            );
+            transition res {
+                |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } -> make_stateless_ok(out_buf, written_length, had_replacements),
+                _ -> EncodeOut {
+                        bytes: $out_buf,
+                        length: 0u64,
+                        next_iso_state: ISO_STATE_ASCII,
+                        replaced: false,
+                        invalid: true
+                    }
+            }
+        }
+
+        machine make_stateless_ok(
+            out_buf: @mutable [u8; 8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> EncodeOut
+            reaches none
+        {
+            let clamped: u64 = match written_length <= 8u64 {
+                true -> written_length,
+                false -> 8u64
+            };
+            EncodeOut {
+                bytes: $out_buf,
+                length: clamped,
+                next_iso_state: ISO_STATE_ASCII,
+                replaced: had_replacements,
+                invalid: false
+            }
+        }
+    }
+}
+
+public machine encode_chunk(
+    encoder: @mutable StreamEncoder,
+    input: @[u8],
+    is_last: bool8,
+    mode: |encoding_domains|::TranscodeMode,
+    output: @mutable [u8]
+) -> StreamStep
+    reaches none
+{
+    let drained_written: u64 = drain_pending_out(encoder.pending_out, encoder.pending_out_off, encoder.pending_out_len, output, 0u64);
+    let new_off_u64: u64 = (encoder.pending_out_off as u64) + drained_written;
+    let clamped_off: u8 = match new_off_u64 <= 8u64 {
+        true -> new_off_u64 as u8,
+        false -> 8u8
+    };
+    encoder.pending_out_off = clamped_off;
+    transition clamped_off < encoder.pending_out_len {
+        true -> StreamStep {
+                bytes_read: 0u64,
+                bytes_written: drained_written,
+                status: StreamStatus::OutputFull,
+                had_replacements: false
+            },
+        false -> reset_and_encode(encoder, input, is_last, mode, output, drained_written)
+    }
+
+    machine reset_and_encode(
+        encoder: @mutable StreamEncoder,
+        input: @[u8],
+        is_last: bool8,
+        mode: |encoding_domains|::TranscodeMode,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> StreamStep
+        requires written_length <= output.length
+        reaches none
+    {
+        encoder.pending_out_off = 0u8;
+        encoder.pending_out_len = 0u8;
+        let clamped_pending: u64 = match encoder.pending_in_len <= 4u8 {
+            true -> encoder.pending_in_len as u64,
+            false -> 4u64
+        };
+        drain_pending_enc_loop(encoder, input, 0u64, clamped_pending, is_last, mode, output, written_length, false)
+    }
+
+    machine finish_encode(
+        encoder: @mutable StreamEncoder,
+        bytes_read: u64,
+        is_last: bool8,
+        output: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> StreamStep
+        requires written_length <= output.length
+        reaches none
+    {
+        let needs_iso_reset: bool8 = is_last && (encoder.encoding in |encoding_domains|::EncodingId::Iso2022Jp) && encoder.iso_state != ISO_STATE_ASCII
+            && !encoder.finished_iso_escape;
+        transition needs_iso_reset {
+            true -> flush_iso_reset(encoder, bytes_read, output, written_length, had_replacements),
+            false -> StreamStep {
+                    bytes_read: bytes_read,
+                    bytes_written: written_length,
+                    status: StreamStatus::InputEmpty,
+                    had_replacements: had_replacements
+                }
+        }
+
+        machine flush_iso_reset(
+            encoder: @mutable StreamEncoder,
+            bytes_read: u64,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires written_length <= output.length
+            reaches none
+        {
+            encoder.iso_state = ISO_STATE_ASCII;
+            encoder.finished_iso_escape = true;
+            let esc_ascii: [u8; 8] = [0x1Bu8, 0x28u8, 0x42u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let outcome: EmitOutcome = write_small_chunk(esc_ascii, 3u64, output, written_length);
+            encoder.pending_out = outcome.pending_out;
+            encoder.pending_out_off = outcome.pending_off;
+            encoder.pending_out_len = outcome.pending_len;
+            let status: StreamStatus = match outcome.output_full {
+                true -> StreamStatus::OutputFull,
+                false -> StreamStatus::InputEmpty
+            };
+            StreamStep {
+                bytes_read: bytes_read,
+                bytes_written: outcome.next_written,
+                status: status,
+                had_replacements: had_replacements
+            }
+        }
+    }
+
+    // Phase A: drain buffered pending UTF-8 bytes (terminates by pending_len).
+    machine drain_pending_enc_loop(
+        encoder: @mutable StreamEncoder,
+        input: @[u8],
+        input_offset: u64,
+        pending_len: u64,
+        is_last: bool8,
+        mode: |encoding_domains|::TranscodeMode,
+        output: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> StreamStep
+        requires input_offset <= input.length && pending_len <= 4u64 && written_length <= output.length
+        reaches none
+        terminates by pending_len
+    {
+        transition pending_len == 0u64 {
+            true -> main_encode_loop(encoder, input, input_offset, is_last, mode, output, written_length, had_replacements),
+            false -> step_pending_enc(encoder, input, input_offset, pending_len, is_last, mode, output, written_length, had_replacements)
+        }
+
+        machine step_pending_enc(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            pending_len: u64,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset <= input.length && pending_len >= 1u64 && pending_len <= 4u64 && written_length <= output.length
+            reaches none
+            terminates by pending_len
+        {
+            let win: Window4 = build_window4(@encoder.pending_in, pending_len as u8, input, input_offset);
+            transition win.length >= 1u64 && win.length <= 4u64 && (win.length <= pending_len || win.length - pending_len <= input.length - input_offset) {
+                true -> run_pending_enc(encoder, input, input_offset, pending_len, win, is_last, mode, output, written_length, had_replacements),
+                false -> finish_encode(encoder, input_offset, is_last, output, written_length, had_replacements)
+            }
+        }
+
+        machine run_pending_enc(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            pending_len: u64,
+            win: Window4,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset <= input.length && pending_len >= 1u64 && pending_len <= 4u64 && written_length <= output.length
+            requires win.length >= 1u64 && win.length <= 4u64 && (win.length <= pending_len || win.length - pending_len <= input.length - input_offset)
+            reaches none
+            terminates by pending_len
+        {
+            let unit: DecodeUnit = decode_unit_utf8(win, is_last);
+            transition {
+                unit.kind == 0u8 -> stash_pending_enc(encoder, input, input_offset, pending_len, written_length, had_replacements),
+                unit.kind == 4u8 && (mode in |encoding_domains|::TranscodeMode::Strict) ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::InvalidInput,
+                        had_replacements: had_replacements
+                    },
+                written_length == output.length ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::OutputFull,
+                        had_replacements: had_replacements
+                    },
+                _ -> commit_pending_enc(encoder, input, input_offset, pending_len, win.length, unit, is_last, mode, output, written_length, had_replacements)
+            }
+        }
+
+        machine stash_pending_enc(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            pending_len: u64,
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset <= input.length && pending_len <= 4u64
+            reaches none
+        {
+            let new_len: u8 = append_input_to_pending(@mutable encoder.pending_in, pending_len as u8, input, input_offset);
+            encoder.pending_in_len = new_len;
+            StreamStep {
+                bytes_read: input.length,
+                bytes_written: written_length,
+                status: StreamStatus::InputEmpty,
+                had_replacements: had_replacements
+            }
+        }
+
+        machine commit_pending_enc(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            pending_len: u64,
+            win_len: u64,
+            unit: DecodeUnit,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset <= input.length && pending_len >= 1u64 && pending_len <= 4u64 && written_length <= output.length
+            requires win_len >= 1u64 && win_len <= 4u64 && (win_len <= pending_len || win_len - pending_len <= input.length - input_offset)
+            reaches none
+            terminates by pending_len
+        {
+            let scalar_to_encode: u32 = match unit.kind == 4u8 {
+                true -> |utf8_codec|::UNICODE_REPLACEMENT_SCALAR,
+                false -> unit.scalar_one
+            };
+            let enc_out: EncodeOut = encode_one_scalar(encoder.encoding, scalar_to_encode, encoder.iso_state, mode);
+            transition enc_out.invalid {
+                true ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::InvalidInput,
+                        had_replacements: had_replacements
+                    },
+                false ->
+                    write_pending_enc(
+                        encoder,
+                        input,
+                        input_offset,
+                        pending_len,
+                        win_len,
+                        unit,
+                        enc_out,
+                        is_last,
+                        mode,
+                        output,
+                        written_length,
+                        had_replacements
+                    )
+            }
+        }
+
+        machine write_pending_enc(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            pending_len: u64,
+            win_len: u64,
+            unit: DecodeUnit,
+            enc_out: EncodeOut,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset <= input.length && pending_len >= 1u64 && pending_len <= 4u64 && written_length <= output.length
+            requires win_len >= 1u64 && win_len <= 4u64
+            reaches none
+            terminates by pending_len
+        {
+            let step: u64 = match unit.consumed >= 1u64 && unit.consumed <= win_len {
+                true -> unit.consumed,
+                false -> 1u64
+            };
+            let next_pending_u8: u8 = shift_pending_left(@mutable encoder.pending_in, pending_len as u8, step);
+            let next_pending: u64 = match step < pending_len {
+                true -> pending_len - step,
+                false -> 0u64
+            };
+            let from_input: u64 = match step > pending_len {
+                true -> step - pending_len,
+                false -> 0u64
+            };
+            let safe_from_input: u64 = match from_input <= input.length - input_offset {
+                true -> from_input,
+                false -> input.length - input_offset
+            };
+            encoder.pending_in_len = next_pending_u8;
+            encoder.iso_state = enc_out.next_iso_state;
+            let next_input_offset: u64 = input_offset + safe_from_input;
+            let next_replaced: bool8 = had_replacements || (unit.kind == 4u8) || enc_out.replaced;
+            let out_len: u64 = match enc_out.length <= 8u64 {
+                true -> enc_out.length,
+                false -> 8u64
+            };
+            let outcome: EmitOutcome = write_small_chunk(enc_out.bytes, out_len, output, written_length);
+            encoder.pending_out = outcome.pending_out;
+            encoder.pending_out_off = outcome.pending_off;
+            encoder.pending_out_len = outcome.pending_len;
+            transition outcome.output_full {
+                true ->
+                    StreamStep {
+                        bytes_read: next_input_offset,
+                        bytes_written: outcome.next_written,
+                        status: StreamStatus::OutputFull,
+                        had_replacements: next_replaced
+                    },
+                false -> drain_pending_enc_loop(encoder, input, next_input_offset, next_pending, is_last, mode, output, outcome.next_written, next_replaced)
+            }
+        }
+    }
+
+    // Phase B: main encode loop with pending_in_len == 0 (terminates by input.length - input_offset).
+    machine main_encode_loop(
+        encoder: @mutable StreamEncoder,
+        input: @[u8],
+        input_offset: u64,
+        is_last: bool8,
+        mode: |encoding_domains|::TranscodeMode,
+        output: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> StreamStep
+        requires input_offset <= input.length && written_length <= output.length
+        reaches none
+        terminates by input.length - input_offset
+    {
+        transition input_offset == input.length {
+            true -> finish_encode(encoder, input_offset, is_last, output, written_length, had_replacements),
+            false -> try_ascii_or_scalar(encoder, input, input_offset, is_last, mode, output, written_length, had_replacements)
+        }
+
+        machine try_ascii_or_scalar(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && written_length <= output.length
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let ascii_compat: bool8 = is_ascii_compatible_encoding(encoder.encoding);
+            transition ascii_compat {
+                true -> bulk_ascii_encode(encoder, input, input_offset, is_last, mode, output, written_length, had_replacements),
+                false -> main_scalar_step(encoder, input, input_offset, is_last, mode, output, written_length, had_replacements)
+            }
+        }
+
+        machine bulk_ascii_encode(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && written_length <= output.length
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let non_ascii_offset: u64 = |simd_scan|::first_non_ascii(input, input_offset);
+            let ascii_run: u64 = non_ascii_offset - input_offset;
+            transition ascii_run == 0u64 {
+                true -> main_scalar_step(encoder, input, input_offset, is_last, mode, output, written_length, had_replacements),
+                false -> copy_ascii_chunk(encoder, input, input_offset, ascii_run, is_last, mode, output, written_length, had_replacements)
+            }
+        }
+
+        machine copy_ascii_chunk(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            ascii_run: u64,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && ascii_run > 0u64 && ascii_run <= input.length - input_offset
+            requires written_length <= output.length
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let room: u64 = output.length - written_length;
+            transition room == 0u64 {
+                true ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::OutputFull,
+                        had_replacements: had_replacements
+                    },
+                false -> commit_ascii(encoder, input, input_offset, ascii_run, room, is_last, mode, output, written_length, had_replacements)
+            }
+        }
+
+        machine commit_ascii(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            ascii_run: u64,
+            room: u64,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && ascii_run > 0u64 && ascii_run <= input.length - input_offset
+            requires written_length <= output.length && room > 0u64 && room == output.length - written_length
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let to_copy: u64 = match ascii_run <= room {
+                true -> ascii_run,
+                false -> room
+            };
+            _ = |slice_ops|::copy_bytes_range(input, output, input_offset, written_length, to_copy);
+            let next_in: u64 = input_offset + to_copy;
+            let next_out: u64 = written_length + to_copy;
+            transition to_copy < ascii_run {
+                true -> StreamStep {
+                        bytes_read: next_in,
+                        bytes_written: next_out,
+                        status: StreamStatus::OutputFull,
+                        had_replacements: had_replacements
+                    },
+                false -> main_encode_loop(encoder, input, next_in, is_last, mode, output, next_out, had_replacements)
+            }
+        }
+
+        machine main_scalar_step(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && written_length <= output.length
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let win: Window4 = build_window4(@encoder.pending_in, 0u8, input, input_offset);
+            transition win.length >= 1u64 && win.length <= 4u64 && win.length <= input.length - input_offset {
+                true -> run_main_enc(encoder, input, input_offset, win, is_last, mode, output, written_length, had_replacements),
+                false -> finish_encode(encoder, input_offset, is_last, output, written_length, had_replacements)
+            }
+        }
+
+        machine run_main_enc(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            win: Window4,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && written_length <= output.length
+            requires win.length >= 1u64 && win.length <= 4u64 && win.length <= input.length - input_offset
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let unit: DecodeUnit = decode_unit_utf8(win, is_last);
+            transition {
+                unit.kind == 0u8 -> stash_main_enc(encoder, input, input_offset, written_length, had_replacements),
+                unit.kind == 4u8 && (mode in |encoding_domains|::TranscodeMode::Strict) ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::InvalidInput,
+                        had_replacements: had_replacements
+                    },
+                written_length == output.length ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::OutputFull,
+                        had_replacements: had_replacements
+                    },
+                _ -> commit_main_enc(encoder, input, input_offset, win.length, unit, is_last, mode, output, written_length, had_replacements)
+            }
+        }
+
+        machine stash_main_enc(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset <= input.length
+            reaches none
+        {
+            let new_len: u8 = append_input_to_pending(@mutable encoder.pending_in, 0u8, input, input_offset);
+            encoder.pending_in_len = new_len;
+            StreamStep {
+                bytes_read: input.length,
+                bytes_written: written_length,
+                status: StreamStatus::InputEmpty,
+                had_replacements: had_replacements
+            }
+        }
+
+        machine commit_main_enc(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            win_len: u64,
+            unit: DecodeUnit,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && written_length <= output.length
+            requires win_len >= 1u64 && win_len <= 4u64 && win_len <= input.length - input_offset
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let scalar_to_encode: u32 = match unit.kind == 4u8 {
+                true -> |utf8_codec|::UNICODE_REPLACEMENT_SCALAR,
+                false -> unit.scalar_one
+            };
+            let enc_out: EncodeOut = encode_one_scalar(encoder.encoding, scalar_to_encode, encoder.iso_state, mode);
+            transition enc_out.invalid {
+                true ->
+                    StreamStep {
+                        bytes_read: input_offset,
+                        bytes_written: written_length,
+                        status: StreamStatus::InvalidInput,
+                        had_replacements: had_replacements
+                    },
+                false -> write_main_enc(encoder, input, input_offset, win_len, unit, enc_out, is_last, mode, output, written_length, had_replacements)
+            }
+        }
+
+        machine write_main_enc(
+            encoder: @mutable StreamEncoder,
+            input: @[u8],
+            input_offset: u64,
+            win_len: u64,
+            unit: DecodeUnit,
+            enc_out: EncodeOut,
+            is_last: bool8,
+            mode: |encoding_domains|::TranscodeMode,
+            output: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> StreamStep
+            requires input_offset < input.length && written_length <= output.length
+            requires win_len >= 1u64 && win_len <= 4u64 && win_len <= input.length - input_offset
+            reaches none
+            terminates by input.length - input_offset
+        {
+            let step: u64 = match unit.consumed >= 1u64 && unit.consumed <= win_len {
+                true -> unit.consumed,
+                false -> 1u64
+            };
+            encoder.iso_state = enc_out.next_iso_state;
+            let next_input_offset: u64 = input_offset + step;
+            let next_replaced: bool8 = had_replacements || (unit.kind == 4u8) || enc_out.replaced;
+            let out_len: u64 = match enc_out.length <= 8u64 {
+                true -> enc_out.length,
+                false -> 8u64
+            };
+            let outcome: EmitOutcome = write_small_chunk(enc_out.bytes, out_len, output, written_length);
+            encoder.pending_out = outcome.pending_out;
+            encoder.pending_out_off = outcome.pending_off;
+            encoder.pending_out_len = outcome.pending_len;
+            transition outcome.output_full {
+                true ->
+                    StreamStep {
+                        bytes_read: next_input_offset,
+                        bytes_written: outcome.next_written,
+                        status: StreamStatus::OutputFull,
+                        had_replacements: next_replaced
+                    },
+                false -> main_encode_loop(encoder, input, next_input_offset, is_last, mode, output, outcome.next_written, next_replaced)
+            }
+        }
+    }
+}

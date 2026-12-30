@@ -1,9 +1,17 @@
-// Layer 2: Unicode scalar case folding, UAX #29 grapheme cluster boundary stepping,
-// and Latin-1 Supplement canonical decomposition/composition foundation.
+// Layer 2: Full Unicode 18.0.0 UCD-backed operations (`reaches none`, zero allocation).
+// - Simple + common case folding (`CaseFolding.txt` status C + S across all planes)
+// - UAX #29 Extended Grapheme Cluster boundaries (incl. Extended_Pictographic & GB9c Indic Conjunct Break)
+// - UAX #15 Canonical Decomposition (NFD) and Canonical Composition (NFC) in caller-owned buffers
+// - Backward-compatible Latin-1 decomposition/composition helpers
+use {omega}/language/core/collections/slice.omg as slice_ops;
 use encodings/unicode/utf8.omg as utf8_codec;
+use operations/simd_scan.omg;
+use operations/ucd/case_folding.omg as ucd_case;
+use operations/ucd/grapheme.omg as ucd_grapheme;
+use operations/ucd/normalization.omg as ucd_norm;
 
 // ---------------------------------------------------------------------------
-// Case folding (ASCII + Latin-1 Supplement + Latin Extended-A + Greek + Cyrillic)
+// Case folding (Full Unicode 18.0.0 CaseFolding.txt status C + S)
 // ---------------------------------------------------------------------------
 
 public machine fold_unicode_scalar(
@@ -11,53 +19,7 @@ public machine fold_unicode_scalar(
 ) -> u32
     reaches none
 {
-    let folded: u32 = match {
-        // ASCII A-Z
-        scalar_value >= 0x0041u32 && scalar_value <= 0x005Au32 -> scalar_value + 0x0020u32,
-        // Micro sign -> Greek small mu
-        scalar_value == 0x00B5u32 -> 0x03BCu32,
-        // Latin-1 Supplement uppercase
-        scalar_value >= 0x00C0u32 && scalar_value <= 0x00D6u32 -> scalar_value + 0x0020u32,
-        scalar_value >= 0x00D8u32 && scalar_value <= 0x00DEu32 -> scalar_value + 0x0020u32,
-        // Latin Extended-A
-        scalar_value >= 0x0100u32 && scalar_value <= 0x012Eu32 && (scalar_value & 1u32) == 0u32 -> scalar_value + 1u32,
-        scalar_value == 0x0130u32 -> 0x0069u32,
-        scalar_value >= 0x0132u32 && scalar_value <= 0x0136u32 && (scalar_value & 1u32) == 0u32 -> scalar_value + 1u32,
-        scalar_value >= 0x0139u32 && scalar_value <= 0x0147u32 && (scalar_value & 1u32) == 1u32 -> scalar_value + 1u32,
-        scalar_value >= 0x014Au32 && scalar_value <= 0x0176u32 && (scalar_value & 1u32) == 0u32 -> scalar_value + 1u32,
-        scalar_value == 0x0178u32 -> 0x00FFu32,
-        scalar_value >= 0x0179u32 && scalar_value <= 0x017Du32 && (scalar_value & 1u32) == 1u32 -> scalar_value + 1u32,
-        scalar_value == 0x017Fu32 -> 0x0073u32,
-        // Greek and Coptic
-        scalar_value == 0x0386u32 -> 0x03ACu32,
-        scalar_value >= 0x0388u32 && scalar_value <= 0x038Au32 -> scalar_value + 0x0025u32,
-        scalar_value == 0x038Cu32 -> 0x03CCu32,
-        scalar_value >= 0x038Eu32 && scalar_value <= 0x038Fu32 -> scalar_value + 0x003Fu32,
-        scalar_value >= 0x0391u32 && scalar_value <= 0x03A1u32 -> scalar_value + 0x0020u32,
-        scalar_value >= 0x03A3u32 && scalar_value <= 0x03ABu32 -> scalar_value + 0x0020u32,
-        scalar_value == 0x03C2u32 -> 0x03C3u32,
-        scalar_value == 0x03CFu32 -> 0x03D7u32,
-        scalar_value == 0x03D0u32 -> 0x03B2u32,
-        scalar_value == 0x03D1u32 -> 0x03B8u32,
-        scalar_value == 0x03D5u32 -> 0x03C6u32,
-        scalar_value == 0x03D6u32 -> 0x03C0u32,
-        scalar_value == 0x03F0u32 -> 0x03BAu32,
-        scalar_value == 0x03F1u32 -> 0x03C1u32,
-        scalar_value == 0x03F4u32 -> 0x03B8u32,
-        scalar_value == 0x03F5u32 -> 0x03B5u32,
-        scalar_value == 0x03F9u32 -> 0x03F2u32,
-        scalar_value >= 0x03FDu32 && scalar_value <= 0x03FFu32 -> scalar_value - 0x0082u32,
-        // Cyrillic
-        scalar_value >= 0x0400u32 && scalar_value <= 0x040Fu32 -> scalar_value + 0x0050u32,
-        scalar_value >= 0x0410u32 && scalar_value <= 0x042Fu32 -> scalar_value + 0x0020u32,
-        scalar_value >= 0x0460u32 && scalar_value <= 0x0480u32 && (scalar_value & 1u32) == 0u32 -> scalar_value + 1u32,
-        scalar_value >= 0x048Au32 && scalar_value <= 0x04BEu32 && (scalar_value & 1u32) == 0u32 -> scalar_value + 1u32,
-        scalar_value == 0x04C0u32 -> 0x04CFu32,
-        scalar_value >= 0x04C1u32 && scalar_value <= 0x04CDu32 && (scalar_value & 1u32) == 1u32 -> scalar_value + 1u32,
-        scalar_value >= 0x04D0u32 && scalar_value <= 0x04FEu32 && (scalar_value & 1u32) == 0u32 -> scalar_value + 1u32,
-        _ -> scalar_value
-    };
-    folded
+    |ucd_case|::fold_unicode_scalar_ucd(scalar_value)
 }
 
 public machine utf8_equal_ignore_case_basic(
@@ -150,139 +112,60 @@ public machine utf8_equal_ignore_case_basic(
 }
 
 // ---------------------------------------------------------------------------
-// UAX #29 Grapheme Cluster Boundary Stepping
+// Full UAX #29 Extended Grapheme Cluster Boundary Stepping (Unicode 18.0.0)
 // ---------------------------------------------------------------------------
 
-data GraphemeBreakClass [copy] {
-    case Cr;
-    case Lf;
-    case Control;
-    case Extend;
-    case Zwj;
-    case SpacingMark;
-    case RegionalIndicator;
-    case HangulL;
-    case HangulV;
-    case HangulT;
-    case HangulLv;
-    case HangulLvt;
-    case ExtendedPictographic;
-    case Other;
-}
+const EXTPICT_NONE: u8 = 0u8;
+const EXTPICT_SEEN: u8 = 1u8;
+const EXTPICT_ZWJ: u8 = 2u8;
 
-machine is_grapheme_extend(
-    scalar_value: u32
+machine is_gbp_control_or_newline(
+    gbp: u8
 ) -> bool8
     reaches none
 {
-    (scalar_value >= 0x0300u32 && scalar_value <= 0x036Fu32) || (scalar_value >= 0x0483u32 && scalar_value <= 0x0489u32) || (scalar_value >= 0x0591u32
-        && scalar_value <= 0x05BDu32) || scalar_value == 0x05BFu32 || (scalar_value >= 0x05C1u32 && scalar_value <= 0x05C2u32) || (scalar_value >= 0x05C4u32
-        && scalar_value <= 0x05C5u32) || scalar_value == 0x05C7u32 || (scalar_value >= 0x0610u32 && scalar_value <= 0x061Au32) || (scalar_value >= 0x064Bu32
-        && scalar_value <= 0x065Fu32) || scalar_value == 0x0670u32 || (scalar_value >= 0x1AB0u32 && scalar_value <= 0x1AFFu32) || (scalar_value >= 0x1DC0u32
-        && scalar_value <= 0x1DFFu32) || scalar_value == 0x200Cu32 || (scalar_value >= 0x20D0u32 && scalar_value <= 0x20FFu32) || (scalar_value >= 0x3099u32
-        && scalar_value <= 0x309Au32) || (scalar_value >= 0xFE00u32 && scalar_value <= 0xFE0Fu32) || (scalar_value >= 0xFE20u32 && scalar_value <= 0xFE2Fu32)
-        || (scalar_value >= 0x1F3FBu32 && scalar_value <= 0x1F3FFu32) || (scalar_value >= 0xE0020u32 && scalar_value <= 0xE007Fu32) || (scalar_value >= 0xE0100u32
-        && scalar_value <= 0xE01EFu32)
+    gbp == |ucd_grapheme|::GBP_CR || gbp == |ucd_grapheme|::GBP_LF || gbp == |ucd_grapheme|::GBP_CONTROL
 }
 
-machine is_extended_pictographic(
-    scalar_value: u32
-) -> bool8
-    reaches none
-{
-    (scalar_value >= 0x231Au32 && scalar_value <= 0x231Bu32) || (scalar_value >= 0x23E9u32 && scalar_value <= 0x23F3u32) || (scalar_value >= 0x23F8u32
-        && scalar_value <= 0x23FAu32) || (scalar_value >= 0x2600u32 && scalar_value <= 0x27BFu32) || (scalar_value >= 0x2B50u32 && scalar_value <= 0x2B55u32)
-        || (scalar_value >= 0x1F000u32 && scalar_value <= 0x1F1E5u32) || (scalar_value >= 0x1F200u32 && scalar_value <= 0x1F3FAu32) || (scalar_value >= 0x1F400u32
-        && scalar_value <= 0x1FAFFu32)
-}
-
-machine classify_grapheme_scalar(
-    scalar_value: u32
-) -> GraphemeBreakClass
-    reaches none
-{
-    let extend: bool8 = is_grapheme_extend(scalar_value);
-    let pictographic: bool8 = is_extended_pictographic(scalar_value);
-    let category: GraphemeBreakClass = match {
-        scalar_value == 0x000Du32 -> GraphemeBreakClass::Cr,
-        scalar_value == 0x000Au32 -> GraphemeBreakClass::Lf,
-        scalar_value == 0x200Du32 -> GraphemeBreakClass::Zwj,
-        scalar_value <= 0x001Fu32 || (scalar_value >= 0x007Fu32 && scalar_value <= 0x009Fu32) || scalar_value == 0x00ADu32 || scalar_value == 0x200Bu32 || scalar_value == 0x2028u32 || scalar_value == 0x2029u32 || scalar_value == 0xFEFFu32 ->
-            GraphemeBreakClass::Control,
-        extend -> GraphemeBreakClass::Extend,
-        scalar_value == 0x0903u32 || (scalar_value >= 0x093Eu32 && scalar_value <= 0x0940u32) || (scalar_value >= 0x0949u32 && scalar_value <= 0x094Cu32) ->
-            GraphemeBreakClass::SpacingMark,
-        scalar_value >= 0x1F1E6u32 && scalar_value <= 0x1F1FFu32 -> GraphemeBreakClass::RegionalIndicator,
-        (scalar_value >= 0x1100u32 && scalar_value <= 0x115Fu32) || (scalar_value >= 0xA960u32 && scalar_value <= 0xA97Cu32) -> GraphemeBreakClass::HangulL,
-        (scalar_value >= 0x1160u32 && scalar_value <= 0x11A7u32) || (scalar_value >= 0xD7B0u32 && scalar_value <= 0xD7C6u32) -> GraphemeBreakClass::HangulV,
-        (scalar_value >= 0x11A8u32 && scalar_value <= 0x11FFu32) || (scalar_value >= 0xD7CBu32 && scalar_value <= 0xD7FBu32) -> GraphemeBreakClass::HangulT,
-        scalar_value >= 0xAC00u32 && scalar_value <= 0xD7A3u32 ->
-            match ((scalar_value - 0xAC00u32) % 28u32) == 0u32 {
-                true -> GraphemeBreakClass::HangulLv,
-                false -> GraphemeBreakClass::HangulLvt
-            },
-        pictographic -> GraphemeBreakClass::ExtendedPictographic,
-        _ -> GraphemeBreakClass::Other
-    };
-    category
-}
-
-machine is_control_or_newline(
-    category: GraphemeBreakClass
-) -> bool8
-    reaches none
-{
-    let result: bool8 = match category {
-        GraphemeBreakClass::Cr -> true,
-        GraphemeBreakClass::Lf -> true,
-        GraphemeBreakClass::Control -> true,
-        GraphemeBreakClass::Extend -> false,
-        GraphemeBreakClass::Zwj -> false,
-        GraphemeBreakClass::SpacingMark -> false,
-        GraphemeBreakClass::RegionalIndicator -> false,
-        GraphemeBreakClass::HangulL -> false,
-        GraphemeBreakClass::HangulV -> false,
-        GraphemeBreakClass::HangulT -> false,
-        GraphemeBreakClass::HangulLv -> false,
-        GraphemeBreakClass::HangulLvt -> false,
-        GraphemeBreakClass::ExtendedPictographic -> false,
-        GraphemeBreakClass::Other -> false
-    };
-    result
-}
-
-machine grapheme_should_join(
-    previous_class: GraphemeBreakClass,
-    next_class: GraphemeBreakClass,
-    seen_pictographic_zwj: bool8,
+machine grapheme_should_join_ucd(
+    prev_gbp: u8,
+    next_gbp: u8,
+    next_is_extpict: bool8,
+    next_incb: u8,
+    extpict_state: u8,
+    incb_linker_active: bool8,
     ri_odd_count: bool8
 ) -> bool8
     reaches none
 {
-    let previous_is_control: bool8 = is_control_or_newline(previous_class);
-    let next_is_control: bool8 = is_control_or_newline(next_class);
+    let prev_ctrl: bool8 = is_gbp_control_or_newline(prev_gbp);
+    let next_ctrl: bool8 = is_gbp_control_or_newline(next_gbp);
     let join: bool8 = match {
         // GB3: CR x LF
-        (previous_class in GraphemeBreakClass::Cr) && (next_class in GraphemeBreakClass::Lf) -> true,
+        prev_gbp == |ucd_grapheme|::GBP_CR && next_gbp == |ucd_grapheme|::GBP_LF -> true,
         // GB4 & GB5: break around Control / CR / LF
-        previous_is_control || next_is_control -> false,
+        prev_ctrl || next_ctrl -> false,
         // GB6: L x (L | V | LV | LVT)
-        (previous_class in GraphemeBreakClass::HangulL) && ((next_class in GraphemeBreakClass::HangulL) || (next_class in GraphemeBreakClass::HangulV) || (next_class in GraphemeBreakClass::HangulLv) || (next_class in GraphemeBreakClass::HangulLvt)) ->
+        prev_gbp == |ucd_grapheme|::GBP_L && (next_gbp == |ucd_grapheme|::GBP_L || next_gbp == |ucd_grapheme|::GBP_V || next_gbp == |ucd_grapheme|::GBP_LV || next_gbp == |ucd_grapheme|::GBP_LVT) ->
             true,
         // GB7: (LV | V) x (V | T)
-        ((previous_class in GraphemeBreakClass::HangulLv) || (previous_class in GraphemeBreakClass::HangulV)) && ((next_class in GraphemeBreakClass::HangulV) || (next_class in GraphemeBreakClass::HangulT)) ->
+        (prev_gbp == |ucd_grapheme|::GBP_LV || prev_gbp == |ucd_grapheme|::GBP_V) && (next_gbp == |ucd_grapheme|::GBP_V || next_gbp == |ucd_grapheme|::GBP_T) ->
             true,
         // GB8: (LVT | T) x T
-        ((previous_class in GraphemeBreakClass::HangulLvt) || (previous_class in GraphemeBreakClass::HangulT)) && (next_class in GraphemeBreakClass::HangulT) ->
-            true,
+        (prev_gbp == |ucd_grapheme|::GBP_LVT || prev_gbp == |ucd_grapheme|::GBP_T) && next_gbp == |ucd_grapheme|::GBP_T -> true,
         // GB9: x (Extend | ZWJ)
-        (next_class in GraphemeBreakClass::Extend) || (next_class in GraphemeBreakClass::Zwj) -> true,
+        next_gbp == |ucd_grapheme|::GBP_EXTEND || next_gbp == |ucd_grapheme|::GBP_ZWJ -> true,
         // GB9a: x SpacingMark
-        next_class in GraphemeBreakClass::SpacingMark -> true,
-        // GB11: ExtPict Extend* ZWJ x ExtPict
-        seen_pictographic_zwj && (next_class in GraphemeBreakClass::ExtendedPictographic) -> true,
-        // GB12/GB13: RI x RI when odd number of preceding RIs in cluster
-        ri_odd_count && (next_class in GraphemeBreakClass::RegionalIndicator) -> true,
+        next_gbp == |ucd_grapheme|::GBP_SPACING_MARK -> true,
+        // GB9b: Prepend x
+        prev_gbp == |ucd_grapheme|::GBP_PREPEND -> true,
+        // GB9c (Unicode 18.0.0): \p{InCB=Linker} [\p{InCB=Extend} \p{InCB=Linker}]* x \p{InCB=Consonant}
+        incb_linker_active && next_incb == |ucd_grapheme|::INCB_CONSONANT -> true,
+        // GB11: \p{Extended_Pictographic} Extend* ZWJ x \p{Extended_Pictographic}
+        extpict_state == EXTPICT_ZWJ && next_is_extpict -> true,
+        // GB12 & GB13: sot (RI RI)* RI x RI
+        ri_odd_count && next_gbp == |ucd_grapheme|::GBP_REGIONAL_INDICATOR -> true,
+        // GB999: Any ÷ Any
         _ -> false
     };
     join
@@ -346,18 +229,25 @@ public machine next_grapheme_boundary(
             true -> first_length,
             false -> 1u64
         };
-        let first_class: GraphemeBreakClass = classify_grapheme_scalar(first_scalar);
-        let in_pictographic: bool8 = first_class in GraphemeBreakClass::ExtendedPictographic;
-        let ri_odd: bool8 = first_class in GraphemeBreakClass::RegionalIndicator;
-        extend_cluster(bytes, start_offset + step, first_class, in_pictographic, false, ri_odd)
+        let raw_props: u8 = |ucd_grapheme|::grapheme_raw_props(first_scalar);
+        let first_gbp: u8 = |ucd_grapheme|::grapheme_break_class(raw_props);
+        let first_extpict: bool8 = |ucd_grapheme|::is_extended_pictographic(raw_props);
+        let first_incb: u8 = |ucd_grapheme|::indic_conjunct_break(raw_props);
+        let init_extpict: u8 = match first_extpict {
+            true -> EXTPICT_SEEN,
+            false -> EXTPICT_NONE
+        };
+        let init_incb_linker: bool8 = first_incb == |ucd_grapheme|::INCB_LINKER;
+        let init_ri_odd: bool8 = first_gbp == |ucd_grapheme|::GBP_REGIONAL_INDICATOR;
+        extend_cluster(bytes, start_offset + step, first_gbp, init_extpict, init_incb_linker, init_ri_odd)
     }
 
     machine extend_cluster(
         bytes: @[u8],
         cursor_offset: u64,
-        previous_class: GraphemeBreakClass,
-        in_pictographic: bool8,
-        seen_pictographic_zwj: bool8,
+        prev_gbp: u8,
+        extpict_state: u8,
+        incb_linker_active: bool8,
         ri_odd_count: bool8
     ) -> u64
         requires cursor_offset <= bytes.length
@@ -367,15 +257,15 @@ public machine next_grapheme_boundary(
     {
         transition cursor_offset == bytes.length {
             true -> bytes.length,
-            false -> inspect_next(bytes, cursor_offset, previous_class, in_pictographic, seen_pictographic_zwj, ri_odd_count)
+            false -> inspect_next(bytes, cursor_offset, prev_gbp, extpict_state, incb_linker_active, ri_odd_count)
         }
 
         machine inspect_next(
             bytes: @[u8],
             cursor_offset: u64,
-            previous_class: GraphemeBreakClass,
-            in_pictographic: bool8,
-            seen_pictographic_zwj: bool8,
+            prev_gbp: u8,
+            extpict_state: u8,
+            incb_linker_active: bool8,
             ri_odd_count: bool8
         ) -> u64
             requires cursor_offset < bytes.length
@@ -386,7 +276,7 @@ public machine next_grapheme_boundary(
             let next_decoded: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(bytes, cursor_offset);
             transition next_decoded {
                 |utf8_codec|::DecodeScalarResult::Ok { scalar_value, byte_length } ->
-                    decide_join(bytes, cursor_offset, previous_class, in_pictographic, seen_pictographic_zwj, ri_odd_count, scalar_value, byte_length),
+                    decide_join(bytes, cursor_offset, prev_gbp, extpict_state, incb_linker_active, ri_odd_count, scalar_value, byte_length),
                 |utf8_codec|::DecodeScalarResult::EndOfInput -> cursor_offset,
                 |utf8_codec|::DecodeScalarResult::InvalidSequence { .. } -> cursor_offset
             }
@@ -395,9 +285,9 @@ public machine next_grapheme_boundary(
         machine decide_join(
             bytes: @[u8],
             cursor_offset: u64,
-            previous_class: GraphemeBreakClass,
-            in_pictographic: bool8,
-            seen_pictographic_zwj: bool8,
+            prev_gbp: u8,
+            extpict_state: u8,
+            incb_linker_active: bool8,
             ri_odd_count: bool8,
             next_scalar: u32,
             next_length: u64
@@ -407,24 +297,32 @@ public machine next_grapheme_boundary(
             ensures result <= bytes.length
             terminates by bytes.length - cursor_offset
         {
-            let next_class: GraphemeBreakClass = classify_grapheme_scalar(next_scalar);
-            let should_join: bool8 = grapheme_should_join(previous_class, next_class, seen_pictographic_zwj, ri_odd_count);
+            let raw_props: u8 = |ucd_grapheme|::grapheme_raw_props(next_scalar);
+            let next_gbp: u8 = |ucd_grapheme|::grapheme_break_class(raw_props);
+            let next_extpict: bool8 = |ucd_grapheme|::is_extended_pictographic(raw_props);
+            let next_incb: u8 = |ucd_grapheme|::indic_conjunct_break(raw_props);
+            let should_join: bool8 = grapheme_should_join_ucd(prev_gbp, next_gbp, next_extpict, next_incb, extpict_state, incb_linker_active, ri_odd_count);
             let step: u64 = match next_length > 0u64 && next_length <= bytes.length - cursor_offset {
                 true -> next_length,
                 false -> 1u64
             };
-            let next_in_pictographic: bool8 = match {
-                next_class in GraphemeBreakClass::ExtendedPictographic -> true,
-                in_pictographic && (next_class in GraphemeBreakClass::Extend) -> true,
+            let next_extpict_state: u8 = match {
+                next_extpict -> EXTPICT_SEEN,
+                extpict_state == EXTPICT_SEEN && next_gbp == |ucd_grapheme|::GBP_EXTEND -> EXTPICT_SEEN,
+                extpict_state == EXTPICT_SEEN && next_gbp == |ucd_grapheme|::GBP_ZWJ -> EXTPICT_ZWJ,
+                _ -> EXTPICT_NONE
+            };
+            let next_incb_linker: bool8 = match {
+                next_incb == |ucd_grapheme|::INCB_LINKER -> true,
+                incb_linker_active && next_incb == |ucd_grapheme|::INCB_EXTEND -> true,
                 _ -> false
             };
-            let next_seen_zwj: bool8 = in_pictographic && (next_class in GraphemeBreakClass::Zwj);
-            let next_ri_odd: bool8 = match next_class in GraphemeBreakClass::RegionalIndicator {
+            let next_ri_odd: bool8 = match next_gbp == |ucd_grapheme|::GBP_REGIONAL_INDICATOR {
                 true -> !ri_odd_count,
                 false -> false
             };
             transition should_join {
-                true -> extend_cluster(bytes, cursor_offset + step, next_class, next_in_pictographic, next_seen_zwj, next_ri_odd),
+                true -> extend_cluster(bytes, cursor_offset + step, next_gbp, next_extpict_state, next_incb_linker, next_ri_odd),
                 false -> cursor_offset
             }
         }
@@ -482,7 +380,787 @@ public machine prev_grapheme_boundary(
 }
 
 // ---------------------------------------------------------------------------
-// Latin-1 Supplement Canonical Decomposition & Composition Foundation
+// Full UAX #15 Unicode Normalization (NFD and NFC, zero-alloc caller buffer)
+// ---------------------------------------------------------------------------
+
+public data NormalizeResult [copy] {
+    # 1 case Ok(written_length: u64);
+    # 2 case InvalidUtf8(byte_offset: u64);
+    # 3 case BufferTooSmall;
+}
+
+const CLUSTER_CAPACITY: u64 = 128u64;
+
+// Insert a combining scalar (ccc > 0) into cluster[0..count] in stable ascending CCC order.
+machine insert_combining_sorted(
+    cluster: @mutable [u32; 128],
+    count: u64,
+    scalar: u32,
+    scalar_ccc: u8
+) -> u64
+    requires count < CLUSTER_CAPACITY
+    ensures result == count + 1u64
+    reaches none
+{
+    cluster[count] = scalar;
+    bubble_down(cluster, count, scalar, scalar_ccc);
+    count + 1u64
+
+    machine bubble_down(
+        cluster: @mutable [u32; 128],
+        pos: u64,
+        scalar: u32,
+        scalar_ccc: u8
+    )
+        requires pos < CLUSTER_CAPACITY
+        reaches none
+        terminates by pos
+    {
+        transition pos == 0u64 {
+            true -> {},
+            false -> check_prev(cluster, pos, scalar, scalar_ccc)
+        }
+
+        machine check_prev(
+            cluster: @mutable [u32; 128],
+            pos: u64,
+            scalar: u32,
+            scalar_ccc: u8
+        )
+            requires pos >= 1u64 && pos < CLUSTER_CAPACITY
+            reaches none
+            terminates by pos
+        {
+            let prev_scalar: u32 = cluster[pos - 1u64];
+            let prev_ccc: u8 = |ucd_norm|::unicode_ccc(prev_scalar);
+            transition prev_ccc > scalar_ccc {
+                true -> swap_and_continue(cluster, pos, prev_scalar, scalar, scalar_ccc),
+                false -> {}
+            }
+        }
+
+        machine swap_and_continue(
+            cluster: @mutable [u32; 128],
+            pos: u64,
+            prev_scalar: u32,
+            scalar: u32,
+            scalar_ccc: u8
+        )
+            requires pos >= 1u64 && pos < CLUSTER_CAPACITY
+            reaches none
+            terminates by pos
+        {
+            cluster[pos] = prev_scalar;
+            cluster[pos - 1u64] = scalar;
+            bubble_down(cluster, pos - 1u64, scalar, scalar_ccc)
+        }
+    }
+}
+
+// UAX #15 Canonical Composition over a starter-headed canonically ordered cluster[0..count].
+// Returns the new compacted length (<= count).
+machine compose_cluster_in_place(
+    cluster: @mutable [u32; 128],
+    count: u64
+) -> u64
+    requires count <= CLUSTER_CAPACITY
+    ensures result <= count
+    reaches none
+{
+    transition count < 2u64 {
+        true -> count,
+        false -> check_starter(cluster, count)
+    }
+
+    machine check_starter(
+        cluster: @mutable [u32; 128],
+        count: u64
+    ) -> u64
+        requires count >= 2u64 && count <= CLUSTER_CAPACITY
+        ensures result <= count
+        reaches none
+    {
+        let starter_ccc: u8 = |ucd_norm|::unicode_ccc(cluster[0u64]);
+        transition starter_ccc != 0u8 {
+            true -> count,
+            false -> loop (cluster, count, 1u64, 1u64, 0u8)
+        }
+    }
+
+    machine loop(
+        cluster: @mutable [u32; 128],
+        count: u64,
+        read_idx: u64,
+        write_idx: u64,
+        last_ccc: u8
+    ) -> u64
+        requires count <= CLUSTER_CAPACITY && read_idx <= count && write_idx <= read_idx
+        ensures result <= count
+        reaches none
+        terminates by count - read_idx
+    {
+        transition read_idx == count {
+            true -> write_idx,
+            false -> step(cluster, count, read_idx, write_idx, last_ccc)
+        }
+
+        machine step(
+            cluster: @mutable [u32; 128],
+            count: u64,
+            read_idx: u64,
+            write_idx: u64,
+            last_ccc: u8
+        ) -> u64
+            requires count <= CLUSTER_CAPACITY && read_idx < count && write_idx <= read_idx
+            ensures result <= count
+            reaches none
+            terminates by count - read_idx
+        {
+            let ch: u32 = cluster[read_idx];
+            let ch_ccc: u8 = |ucd_norm|::unicode_ccc(ch);
+            let blocked: bool8 = last_ccc != 0u8 && last_ccc >= ch_ccc;
+            transition blocked {
+                true -> keep_char(cluster, count, read_idx, write_idx, ch, ch_ccc),
+                false -> try_compose(cluster, count, read_idx, write_idx, last_ccc, ch, ch_ccc)
+            }
+        }
+
+        machine try_compose(
+            cluster: @mutable [u32; 128],
+            count: u64,
+            read_idx: u64,
+            write_idx: u64,
+            last_ccc: u8,
+            ch: u32,
+            ch_ccc: u8
+        ) -> u64
+            requires count <= CLUSTER_CAPACITY && read_idx < count && write_idx <= read_idx
+            ensures result <= count
+            reaches none
+            terminates by count - read_idx
+        {
+            let composed: u32 = |ucd_norm|::compose_canonical_pair(cluster[0u64], ch);
+            transition composed != 0u32 {
+                true -> apply_compose(cluster, count, read_idx, write_idx, last_ccc, composed),
+                false -> keep_char(cluster, count, read_idx, write_idx, ch, ch_ccc)
+            }
+        }
+
+        machine apply_compose(
+            cluster: @mutable [u32; 128],
+            count: u64,
+            read_idx: u64,
+            write_idx: u64,
+            last_ccc: u8,
+            composed: u32
+        ) -> u64
+            requires count <= CLUSTER_CAPACITY && read_idx < count && write_idx <= read_idx
+            ensures result <= count
+            reaches none
+            terminates by count - read_idx
+        {
+            cluster[0u64] = composed;
+            loop (cluster, count, read_idx + 1u64, write_idx, last_ccc)
+        }
+
+        machine keep_char(
+            cluster: @mutable [u32; 128],
+            count: u64,
+            read_idx: u64,
+            write_idx: u64,
+            ch: u32,
+            ch_ccc: u8
+        ) -> u64
+            requires count <= CLUSTER_CAPACITY && read_idx < count && write_idx <= read_idx
+            ensures result <= count
+            reaches none
+            terminates by count - read_idx
+        {
+            cluster[write_idx] = ch;
+            loop (cluster, count, read_idx + 1u64, write_idx + 1u64, ch_ccc)
+        }
+    }
+}
+
+data FlushOutcome [copy] {
+    ok: bool8;
+    next_written: u64;
+}
+
+machine flush_cluster_utf8(
+    cluster: @mutable [u32; 128],
+    count: u64,
+    output: @mutable [u8],
+    written_length: u64
+) -> FlushOutcome
+    requires count <= CLUSTER_CAPACITY && written_length <= output.length
+    ensures result.next_written <= output.length
+    reaches none
+{
+    loop (cluster, count, 0u64, output, written_length)
+
+    machine loop(
+        cluster: @mutable [u32; 128],
+        count: u64,
+        idx: u64,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> FlushOutcome
+        requires count <= CLUSTER_CAPACITY && idx <= count && written_length <= output.length
+        ensures result.next_written <= output.length
+        reaches none
+        terminates by count - idx
+    {
+        transition idx == count {
+            true -> FlushOutcome { ok: true, next_written: written_length },
+            false -> emit_one(cluster, count, idx, output, written_length)
+        }
+
+        machine emit_one(
+            cluster: @mutable [u32; 128],
+            count: u64,
+            idx: u64,
+            output: @mutable [u8],
+            written_length: u64
+        ) -> FlushOutcome
+            requires count <= CLUSTER_CAPACITY && idx < count && written_length <= output.length
+            ensures result.next_written <= output.length
+            reaches none
+            terminates by count - idx
+        {
+            let total_cap: u64 = output.length;
+            let enc: |utf8_codec|::EncodeScalarResult = |utf8_codec|::encode_utf8_scalar(cluster[idx], @mutable output[written_length..total_cap]);
+            transition enc {
+                |utf8_codec|::EncodeScalarResult::Ok { length } -> advance(cluster, count, idx, output, written_length, total_cap, length),
+                _ -> FlushOutcome { ok: false, next_written: written_length }
+            }
+        }
+
+        machine advance(
+            cluster: @mutable [u32; 128],
+            count: u64,
+            idx: u64,
+            output: @mutable [u8],
+            written_length: u64,
+            total_cap: u64,
+            added: u64
+        ) -> FlushOutcome
+            requires count <= CLUSTER_CAPACITY && idx < count && written_length <= output.length && total_cap == output.length
+            ensures result.next_written <= output.length
+            reaches none
+            terminates by count - idx
+        {
+            transition added <= total_cap - written_length {
+                true -> loop (cluster, count, idx + 1u64, output, written_length + added),
+                false -> FlushOutcome { ok: false, next_written: written_length }
+            }
+        }
+    }
+}
+
+data PushOutcome [copy] {
+    ok: bool8;
+    next_count: u64;
+    next_written: u64;
+}
+
+// Push one decomposed scalar into the running cluster, flushing to `output` when a new starter arrives.
+machine push_decomposed_scalar(
+    cluster: @mutable [u32; 128],
+    count: u64,
+    scalar: u32,
+    compose_nfc: bool8,
+    output: @mutable [u8],
+    written_length: u64
+) -> PushOutcome
+    requires count <= CLUSTER_CAPACITY && written_length <= output.length
+    ensures result.next_count <= CLUSTER_CAPACITY && result.next_written <= output.length
+    reaches none
+{
+    let ccc: u8 = |ucd_norm|::unicode_ccc(scalar);
+    transition ccc == 0u8 {
+        true -> handle_starter(cluster, count, scalar, compose_nfc, output, written_length),
+        false -> handle_combining(cluster, count, scalar, ccc, compose_nfc, output, written_length)
+    }
+
+    machine handle_starter(
+        cluster: @mutable [u32; 128],
+        count: u64,
+        scalar: u32,
+        compose_nfc: bool8,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> PushOutcome
+        requires count <= CLUSTER_CAPACITY && written_length <= output.length
+        ensures result.next_count <= CLUSTER_CAPACITY && result.next_written <= output.length
+        reaches none
+    {
+        transition count == 0u64 {
+            true -> start_fresh(cluster, scalar, written_length),
+            false -> finish_prev_cluster(cluster, count, scalar, compose_nfc, output, written_length)
+        }
+    }
+
+    machine start_fresh(
+        cluster: @mutable [u32; 128],
+        scalar: u32,
+        written_length: u64
+    ) -> PushOutcome
+        ensures result.next_count <= CLUSTER_CAPACITY && result.next_written == written_length
+        reaches none
+    {
+        cluster[0u64] = scalar;
+        PushOutcome { ok: true, next_count: 1u64, next_written: written_length }
+    }
+
+    machine finish_prev_cluster(
+        cluster: @mutable [u32; 128],
+        count: u64,
+        scalar: u32,
+        compose_nfc: bool8,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> PushOutcome
+        requires count >= 1u64 && count <= CLUSTER_CAPACITY && written_length <= output.length
+        ensures result.next_count <= CLUSTER_CAPACITY && result.next_written <= output.length
+        reaches none
+    {
+        let final_count: u64 = match compose_nfc {
+            true -> compose_cluster_in_place(cluster, count),
+            false -> count
+        };
+        // In NFC, if the previous cluster reduced to a single starter (CCC == 0), try composing with the new starter
+        // (e.g., Hangul L+V, LV+T, or Indic two-part vowels).
+        transition compose_nfc && final_count == 1u64 {
+            true -> try_starter_compose(cluster, scalar, output, written_length),
+            false -> flush_and_reset(cluster, final_count, scalar, output, written_length)
+        }
+    }
+
+    machine try_starter_compose(
+        cluster: @mutable [u32; 128],
+        scalar: u32,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> PushOutcome
+        requires written_length <= output.length
+        ensures result.next_count <= CLUSTER_CAPACITY && result.next_written <= output.length
+        reaches none
+    {
+        let prev_ccc: u8 = |ucd_norm|::unicode_ccc(cluster[0u64]);
+        let composed: u32 = match prev_ccc == 0u8 {
+            true -> |ucd_norm|::compose_canonical_pair(cluster[0u64], scalar),
+            false -> 0u32
+        };
+        transition composed != 0u32 {
+            true -> start_fresh(cluster, composed, written_length),
+            false -> flush_and_reset(cluster, 1u64, scalar, output, written_length)
+        }
+    }
+
+    machine flush_and_reset(
+        cluster: @mutable [u32; 128],
+        flush_count: u64,
+        next_scalar: u32,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> PushOutcome
+        requires flush_count <= CLUSTER_CAPACITY && written_length <= output.length
+        ensures result.next_count <= CLUSTER_CAPACITY && result.next_written <= output.length
+        reaches none
+    {
+        let flushed: FlushOutcome = flush_cluster_utf8(cluster, flush_count, output, written_length);
+        cluster[0u64] = next_scalar;
+        PushOutcome {
+            ok: flushed.ok,
+            next_count: 1u64,
+            next_written: flushed.next_written
+        }
+    }
+
+    machine handle_combining(
+        cluster: @mutable [u32; 128],
+        count: u64,
+        scalar: u32,
+        ccc: u8,
+        compose_nfc: bool8,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> PushOutcome
+        requires count <= CLUSTER_CAPACITY && written_length <= output.length
+        ensures result.next_count <= CLUSTER_CAPACITY && result.next_written <= output.length
+        reaches none
+    {
+        transition count < CLUSTER_CAPACITY {
+            true -> do_insert(cluster, count, scalar, ccc, written_length),
+            false -> flush_full_and_insert(cluster, count, scalar, compose_nfc, output, written_length)
+        }
+    }
+
+    machine do_insert(
+        cluster: @mutable [u32; 128],
+        count: u64,
+        scalar: u32,
+        ccc: u8,
+        written_length: u64
+    ) -> PushOutcome
+        requires count < CLUSTER_CAPACITY
+        ensures result.next_count <= CLUSTER_CAPACITY && result.next_written == written_length
+        reaches none
+    {
+        let next_count: u64 = insert_combining_sorted(cluster, count, scalar, ccc);
+        PushOutcome {
+            ok: true,
+            next_count: next_count,
+            next_written: written_length
+        }
+    }
+
+    machine flush_full_and_insert(
+        cluster: @mutable [u32; 128],
+        count: u64,
+        scalar: u32,
+        compose_nfc: bool8,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> PushOutcome
+        requires count <= CLUSTER_CAPACITY && written_length <= output.length
+        ensures result.next_count <= CLUSTER_CAPACITY && result.next_written <= output.length
+        reaches none
+    {
+        let final_count: u64 = match compose_nfc {
+            true -> compose_cluster_in_place(cluster, count),
+            false -> count
+        };
+        flush_and_reset(cluster, final_count, scalar, output, written_length)
+    }
+}
+
+machine normalize_utf8_core(
+    input_bytes: @[u8],
+    compose_nfc: bool8,
+    output_buffer: @mutable [u8]
+) -> NormalizeResult
+    reaches none
+{
+    mutable cluster: [u32; 128];
+    norm_loop(input_bytes, 0u64, compose_nfc, @mutable cluster, 0u64, output_buffer, 0u64)
+
+    machine norm_loop(
+        bytes: @[u8],
+        input_offset: u64,
+        compose_nfc: bool8,
+        cluster: @mutable [u32; 128],
+        cluster_count: u64,
+        output: @mutable [u8],
+        written_length: u64
+    ) -> NormalizeResult
+        requires input_offset <= bytes.length && cluster_count <= CLUSTER_CAPACITY && written_length <= output.length
+        reaches none
+        terminates by bytes.length - input_offset
+    {
+        transition input_offset == bytes.length {
+            true -> finish_norm(compose_nfc, cluster, cluster_count, output, written_length),
+            false -> try_ascii_fast_or_scalar(bytes, input_offset, compose_nfc, cluster, cluster_count, output, written_length)
+        }
+
+        machine finish_norm(
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            cluster_count: u64,
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires cluster_count <= CLUSTER_CAPACITY && written_length <= output.length
+            reaches none
+        {
+            let final_count: u64 = match compose_nfc {
+                true -> compose_cluster_in_place(cluster, cluster_count),
+                false -> cluster_count
+            };
+            let flushed: FlushOutcome = flush_cluster_utf8(cluster, final_count, output, written_length);
+            transition flushed.ok {
+                true -> NormalizeResult::Ok { written_length: flushed.next_written },
+                false -> NormalizeResult::BufferTooSmall
+            }
+        }
+
+        machine try_ascii_fast_or_scalar(
+            bytes: @[u8],
+            input_offset: u64,
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            cluster_count: u64,
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires input_offset < bytes.length && cluster_count <= CLUSTER_CAPACITY && written_length <= output.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition cluster_count == 0u64 {
+                true -> check_ascii_run(bytes, input_offset, compose_nfc, cluster, output, written_length),
+                false -> decode_step(bytes, input_offset, compose_nfc, cluster, cluster_count, output, written_length)
+            }
+        }
+
+        machine check_ascii_run(
+            bytes: @[u8],
+            input_offset: u64,
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires input_offset < bytes.length && written_length <= output.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let non_ascii: u64 = |simd_scan|::first_non_ascii(bytes, input_offset);
+            let raw_run: u64 = non_ascii - input_offset;
+            // In NFC, if a non-ASCII byte follows, keep the last ASCII byte in the cluster so combining marks can compose with it!
+            let safe_run: u64 = match compose_nfc && non_ascii < bytes.length && raw_run > 0u64 {
+                true -> raw_run - 1u64,
+                false -> raw_run
+            };
+            transition safe_run > 0u64 {
+                true -> copy_ascii_fast(bytes, input_offset, safe_run, compose_nfc, cluster, output, written_length),
+                false -> decode_step(bytes, input_offset, compose_nfc, cluster, 0u64, output, written_length)
+            }
+        }
+
+        machine copy_ascii_fast(
+            bytes: @[u8],
+            input_offset: u64,
+            safe_run: u64,
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires input_offset < bytes.length && safe_run > 0u64 && safe_run <= bytes.length - input_offset
+            requires written_length <= output.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition safe_run > output.length - written_length {
+                true -> NormalizeResult::BufferTooSmall,
+                false -> commit_ascii_fast(bytes, input_offset, safe_run, compose_nfc, cluster, output, written_length)
+            }
+        }
+
+        machine commit_ascii_fast(
+            bytes: @[u8],
+            input_offset: u64,
+            safe_run: u64,
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires input_offset < bytes.length && safe_run > 0u64 && safe_run <= bytes.length - input_offset
+            requires written_length <= output.length && safe_run <= output.length - written_length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            _ = |slice_ops|::copy_bytes_range(bytes, output, input_offset, written_length, safe_run);
+            norm_loop(bytes, input_offset + safe_run, compose_nfc, cluster, 0u64, output, written_length + safe_run)
+        }
+
+        machine decode_step(
+            bytes: @[u8],
+            input_offset: u64,
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            cluster_count: u64,
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires input_offset < bytes.length && cluster_count <= CLUSTER_CAPACITY && written_length <= output.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let decoded: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(bytes, input_offset);
+            transition decoded {
+                |utf8_codec|::DecodeScalarResult::Ok { scalar_value, byte_length } ->
+                    push_scalar_decomp(bytes, input_offset, scalar_value, byte_length, compose_nfc, cluster, cluster_count, output, written_length),
+                |utf8_codec|::DecodeScalarResult::EndOfInput -> finish_norm(compose_nfc, cluster, cluster_count, output, written_length),
+                |utf8_codec|::DecodeScalarResult::InvalidSequence { .. } -> NormalizeResult::InvalidUtf8 { byte_offset: input_offset }
+            }
+        }
+
+        machine push_scalar_decomp(
+            bytes: @[u8],
+            input_offset: u64,
+            scalar_value: u32,
+            byte_length: u64,
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            cluster_count: u64,
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires input_offset < bytes.length && cluster_count <= CLUSTER_CAPACITY && written_length <= output.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let step: u64 = match byte_length > 0u64 && byte_length <= bytes.length - input_offset {
+                true -> byte_length,
+                false -> 1u64
+            };
+            let dec: |ucd_norm|::CanonicalDecomposition = |ucd_norm|::decompose_canonical_scalar(scalar_value);
+            let p1: PushOutcome = push_decomposed_scalar(cluster, cluster_count, dec.first, compose_nfc, output, written_length);
+            transition !p1.ok {
+                true -> NormalizeResult::BufferTooSmall,
+                false -> push_second(bytes, input_offset + step, dec, compose_nfc, cluster, p1.next_count, output, p1.next_written)
+            }
+        }
+
+        machine push_second(
+            bytes: @[u8],
+            next_input_offset: u64,
+            dec: |ucd_norm|::CanonicalDecomposition,
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            cluster_count: u64,
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires next_input_offset <= bytes.length && cluster_count <= CLUSTER_CAPACITY && written_length <= output.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition dec.length < 2u8 {
+                true -> norm_loop(bytes, next_input_offset, compose_nfc, cluster, cluster_count, output, written_length),
+                false -> do_push_second(bytes, next_input_offset, dec, compose_nfc, cluster, cluster_count, output, written_length)
+            }
+        }
+
+        machine do_push_second(
+            bytes: @[u8],
+            next_input_offset: u64,
+            dec: |ucd_norm|::CanonicalDecomposition,
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            cluster_count: u64,
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires next_input_offset <= bytes.length && cluster_count <= CLUSTER_CAPACITY && written_length <= output.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            let p2: PushOutcome = push_decomposed_scalar(cluster, cluster_count, dec.second, compose_nfc, output, written_length);
+            transition !p2.ok {
+                true -> NormalizeResult::BufferTooSmall,
+                false -> push_third(bytes, next_input_offset, dec, compose_nfc, cluster, p2.next_count, output, p2.next_written)
+            }
+        }
+
+        machine push_third(
+            bytes: @[u8],
+            next_input_offset: u64,
+            dec: |ucd_norm|::CanonicalDecomposition,
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            cluster_count: u64,
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires next_input_offset <= bytes.length && cluster_count <= CLUSTER_CAPACITY && written_length <= output.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition dec.length < 3u8 {
+                true -> norm_loop(bytes, next_input_offset, compose_nfc, cluster, cluster_count, output, written_length),
+                false -> do_push_third(bytes, next_input_offset, dec, compose_nfc, cluster, cluster_count, output, written_length)
+            }
+        }
+
+        machine do_push_third(
+            bytes: @[u8],
+            next_input_offset: u64,
+            dec: |ucd_norm|::CanonicalDecomposition,
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            cluster_count: u64,
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires next_input_offset <= bytes.length && cluster_count <= CLUSTER_CAPACITY && written_length <= output.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            let p3: PushOutcome = push_decomposed_scalar(cluster, cluster_count, dec.third, compose_nfc, output, written_length);
+            transition !p3.ok {
+                true -> NormalizeResult::BufferTooSmall,
+                false -> push_fourth(bytes, next_input_offset, dec, compose_nfc, cluster, p3.next_count, output, p3.next_written)
+            }
+        }
+
+        machine push_fourth(
+            bytes: @[u8],
+            next_input_offset: u64,
+            dec: |ucd_norm|::CanonicalDecomposition,
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            cluster_count: u64,
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires next_input_offset <= bytes.length && cluster_count <= CLUSTER_CAPACITY && written_length <= output.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            transition dec.length < 4u8 {
+                true -> norm_loop(bytes, next_input_offset, compose_nfc, cluster, cluster_count, output, written_length),
+                false -> do_push_fourth(bytes, next_input_offset, dec, compose_nfc, cluster, cluster_count, output, written_length)
+            }
+        }
+
+        machine do_push_fourth(
+            bytes: @[u8],
+            next_input_offset: u64,
+            dec: |ucd_norm|::CanonicalDecomposition,
+            compose_nfc: bool8,
+            cluster: @mutable [u32; 128],
+            cluster_count: u64,
+            output: @mutable [u8],
+            written_length: u64
+        ) -> NormalizeResult
+            requires next_input_offset <= bytes.length && cluster_count <= CLUSTER_CAPACITY && written_length <= output.length
+            reaches none
+            terminates by bytes.length - next_input_offset
+        {
+            let p4: PushOutcome = push_decomposed_scalar(cluster, cluster_count, dec.fourth, compose_nfc, output, written_length);
+            transition !p4.ok {
+                true -> NormalizeResult::BufferTooSmall,
+                false -> norm_loop(bytes, next_input_offset, compose_nfc, cluster, p4.next_count, output, p4.next_written)
+            }
+        }
+    }
+}
+
+public machine normalize_nfd(
+    input_bytes: @[u8],
+    output_buffer: @mutable [u8]
+) -> NormalizeResult
+    reaches none
+{
+    normalize_utf8_core(input_bytes, false, output_buffer)
+}
+
+public machine normalize_nfc(
+    input_bytes: @[u8],
+    output_buffer: @mutable [u8]
+) -> NormalizeResult
+    reaches none
+{
+    normalize_utf8_core(input_bytes, true, output_buffer)
+}
+
+// ---------------------------------------------------------------------------
+// Backward-compatible Latin-1 Supplement Canonical Decomposition & Composition
 // ---------------------------------------------------------------------------
 
 public data CanonicalDecomposition [copy] {
@@ -501,279 +1179,34 @@ public machine decompose_latin1_scalar(
 ) -> CanonicalDecomposition
     reaches none
 {
-    let outcome: CanonicalDecomposition = match scalar_value {
-        0x00C0u32 -> CanonicalDecomposition {
-                base_scalar: 0x0041u32,
-                combining_mark: 0x0300u32,
-                decomposed: true
-            },
-        0x00C1u32 -> CanonicalDecomposition {
-                base_scalar: 0x0041u32,
-                combining_mark: 0x0301u32,
-                decomposed: true
-            },
-        0x00C2u32 -> CanonicalDecomposition {
-                base_scalar: 0x0041u32,
-                combining_mark: 0x0302u32,
-                decomposed: true
-            },
-        0x00C3u32 -> CanonicalDecomposition {
-                base_scalar: 0x0041u32,
-                combining_mark: 0x0303u32,
-                decomposed: true
-            },
-        0x00C4u32 -> CanonicalDecomposition {
-                base_scalar: 0x0041u32,
-                combining_mark: 0x0308u32,
-                decomposed: true
-            },
-        0x00C5u32 -> CanonicalDecomposition {
-                base_scalar: 0x0041u32,
-                combining_mark: 0x030Au32,
-                decomposed: true
-            },
-        0x00C7u32 -> CanonicalDecomposition {
-                base_scalar: 0x0043u32,
-                combining_mark: 0x0327u32,
-                decomposed: true
-            },
-        0x00C8u32 -> CanonicalDecomposition {
-                base_scalar: 0x0045u32,
-                combining_mark: 0x0300u32,
-                decomposed: true
-            },
-        0x00C9u32 -> CanonicalDecomposition {
-                base_scalar: 0x0045u32,
-                combining_mark: 0x0301u32,
-                decomposed: true
-            },
-        0x00CAu32 -> CanonicalDecomposition {
-                base_scalar: 0x0045u32,
-                combining_mark: 0x0302u32,
-                decomposed: true
-            },
-        0x00CBu32 -> CanonicalDecomposition {
-                base_scalar: 0x0045u32,
-                combining_mark: 0x0308u32,
-                decomposed: true
-            },
-        0x00CCu32 -> CanonicalDecomposition {
-                base_scalar: 0x0049u32,
-                combining_mark: 0x0300u32,
-                decomposed: true
-            },
-        0x00CDu32 -> CanonicalDecomposition {
-                base_scalar: 0x0049u32,
-                combining_mark: 0x0301u32,
-                decomposed: true
-            },
-        0x00CEu32 -> CanonicalDecomposition {
-                base_scalar: 0x0049u32,
-                combining_mark: 0x0302u32,
-                decomposed: true
-            },
-        0x00CFu32 -> CanonicalDecomposition {
-                base_scalar: 0x0049u32,
-                combining_mark: 0x0308u32,
-                decomposed: true
-            },
-        0x00D1u32 -> CanonicalDecomposition {
-                base_scalar: 0x004Eu32,
-                combining_mark: 0x0303u32,
-                decomposed: true
-            },
-        0x00D2u32 -> CanonicalDecomposition {
-                base_scalar: 0x004Fu32,
-                combining_mark: 0x0300u32,
-                decomposed: true
-            },
-        0x00D3u32 -> CanonicalDecomposition {
-                base_scalar: 0x004Fu32,
-                combining_mark: 0x0301u32,
-                decomposed: true
-            },
-        0x00D4u32 -> CanonicalDecomposition {
-                base_scalar: 0x004Fu32,
-                combining_mark: 0x0302u32,
-                decomposed: true
-            },
-        0x00D5u32 -> CanonicalDecomposition {
-                base_scalar: 0x004Fu32,
-                combining_mark: 0x0303u32,
-                decomposed: true
-            },
-        0x00D6u32 -> CanonicalDecomposition {
-                base_scalar: 0x004Fu32,
-                combining_mark: 0x0308u32,
-                decomposed: true
-            },
-        0x00D9u32 -> CanonicalDecomposition {
-                base_scalar: 0x0055u32,
-                combining_mark: 0x0300u32,
-                decomposed: true
-            },
-        0x00DAu32 -> CanonicalDecomposition {
-                base_scalar: 0x0055u32,
-                combining_mark: 0x0301u32,
-                decomposed: true
-            },
-        0x00DBu32 -> CanonicalDecomposition {
-                base_scalar: 0x0055u32,
-                combining_mark: 0x0302u32,
-                decomposed: true
-            },
-        0x00DCu32 -> CanonicalDecomposition {
-                base_scalar: 0x0055u32,
-                combining_mark: 0x0308u32,
-                decomposed: true
-            },
-        0x00DDu32 -> CanonicalDecomposition {
-                base_scalar: 0x0059u32,
-                combining_mark: 0x0301u32,
-                decomposed: true
-            },
-        0x00E0u32 -> CanonicalDecomposition {
-                base_scalar: 0x0061u32,
-                combining_mark: 0x0300u32,
-                decomposed: true
-            },
-        0x00E1u32 -> CanonicalDecomposition {
-                base_scalar: 0x0061u32,
-                combining_mark: 0x0301u32,
-                decomposed: true
-            },
-        0x00E2u32 -> CanonicalDecomposition {
-                base_scalar: 0x0061u32,
-                combining_mark: 0x0302u32,
-                decomposed: true
-            },
-        0x00E3u32 -> CanonicalDecomposition {
-                base_scalar: 0x0061u32,
-                combining_mark: 0x0303u32,
-                decomposed: true
-            },
-        0x00E4u32 -> CanonicalDecomposition {
-                base_scalar: 0x0061u32,
-                combining_mark: 0x0308u32,
-                decomposed: true
-            },
-        0x00E5u32 -> CanonicalDecomposition {
-                base_scalar: 0x0061u32,
-                combining_mark: 0x030Au32,
-                decomposed: true
-            },
-        0x00E7u32 -> CanonicalDecomposition {
-                base_scalar: 0x0063u32,
-                combining_mark: 0x0327u32,
-                decomposed: true
-            },
-        0x00E8u32 -> CanonicalDecomposition {
-                base_scalar: 0x0065u32,
-                combining_mark: 0x0300u32,
-                decomposed: true
-            },
-        0x00E9u32 -> CanonicalDecomposition {
-                base_scalar: 0x0065u32,
-                combining_mark: 0x0301u32,
-                decomposed: true
-            },
-        0x00EAu32 -> CanonicalDecomposition {
-                base_scalar: 0x0065u32,
-                combining_mark: 0x0302u32,
-                decomposed: true
-            },
-        0x00EBu32 -> CanonicalDecomposition {
-                base_scalar: 0x0065u32,
-                combining_mark: 0x0308u32,
-                decomposed: true
-            },
-        0x00ECu32 -> CanonicalDecomposition {
-                base_scalar: 0x0069u32,
-                combining_mark: 0x0300u32,
-                decomposed: true
-            },
-        0x00EDu32 -> CanonicalDecomposition {
-                base_scalar: 0x0069u32,
-                combining_mark: 0x0301u32,
-                decomposed: true
-            },
-        0x00EEu32 -> CanonicalDecomposition {
-                base_scalar: 0x0069u32,
-                combining_mark: 0x0302u32,
-                decomposed: true
-            },
-        0x00EFu32 -> CanonicalDecomposition {
-                base_scalar: 0x0069u32,
-                combining_mark: 0x0308u32,
-                decomposed: true
-            },
-        0x00F1u32 -> CanonicalDecomposition {
-                base_scalar: 0x006Eu32,
-                combining_mark: 0x0303u32,
-                decomposed: true
-            },
-        0x00F2u32 -> CanonicalDecomposition {
-                base_scalar: 0x006Fu32,
-                combining_mark: 0x0300u32,
-                decomposed: true
-            },
-        0x00F3u32 -> CanonicalDecomposition {
-                base_scalar: 0x006Fu32,
-                combining_mark: 0x0301u32,
-                decomposed: true
-            },
-        0x00F4u32 -> CanonicalDecomposition {
-                base_scalar: 0x006Fu32,
-                combining_mark: 0x0302u32,
-                decomposed: true
-            },
-        0x00F5u32 -> CanonicalDecomposition {
-                base_scalar: 0x006Fu32,
-                combining_mark: 0x0303u32,
-                decomposed: true
-            },
-        0x00F6u32 -> CanonicalDecomposition {
-                base_scalar: 0x006Fu32,
-                combining_mark: 0x0308u32,
-                decomposed: true
-            },
-        0x00F9u32 -> CanonicalDecomposition {
-                base_scalar: 0x0075u32,
-                combining_mark: 0x0300u32,
-                decomposed: true
-            },
-        0x00FAu32 -> CanonicalDecomposition {
-                base_scalar: 0x0075u32,
-                combining_mark: 0x0301u32,
-                decomposed: true
-            },
-        0x00FBu32 -> CanonicalDecomposition {
-                base_scalar: 0x0075u32,
-                combining_mark: 0x0302u32,
-                decomposed: true
-            },
-        0x00FCu32 -> CanonicalDecomposition {
-                base_scalar: 0x0075u32,
-                combining_mark: 0x0308u32,
-                decomposed: true
-            },
-        0x00FDu32 -> CanonicalDecomposition {
-                base_scalar: 0x0079u32,
-                combining_mark: 0x0301u32,
-                decomposed: true
-            },
-        0x00FFu32 -> CanonicalDecomposition {
-                base_scalar: 0x0079u32,
-                combining_mark: 0x0308u32,
-                decomposed: true
-            },
-        _ -> CanonicalDecomposition {
+    transition scalar_value >= 0x00C0u32 && scalar_value <= 0x00FFu32 {
+        true -> lookup_latin1(scalar_value),
+        false -> CanonicalDecomposition {
                 base_scalar: scalar_value,
                 combining_mark: 0u32,
                 decomposed: false
             }
-    };
-    outcome
+    }
+
+    machine lookup_latin1(
+        scalar_value: u32
+    ) -> CanonicalDecomposition
+        reaches none
+    {
+        let dec: |ucd_norm|::CanonicalDecomposition = |ucd_norm|::decompose_canonical_scalar(scalar_value);
+        transition dec.length == 2u8 {
+            true -> CanonicalDecomposition {
+                    base_scalar: dec.first,
+                    combining_mark: dec.second,
+                    decomposed: true
+                },
+            false -> CanonicalDecomposition {
+                    base_scalar: scalar_value,
+                    combining_mark: 0u32,
+                    decomposed: false
+                }
+        }
+    }
 }
 
 public machine compose_latin1_pair(
@@ -782,61 +1215,9 @@ public machine compose_latin1_pair(
 ) -> CanonicalComposition
     reaches none
 {
-    let outcome: CanonicalComposition = match {
-        base_scalar == 0x0041u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00C0u32 },
-        base_scalar == 0x0041u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00C1u32 },
-        base_scalar == 0x0041u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00C2u32 },
-        base_scalar == 0x0041u32 && combining_mark == 0x0303u32 -> CanonicalComposition::Composed { scalar_value: 0x00C3u32 },
-        base_scalar == 0x0041u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00C4u32 },
-        base_scalar == 0x0041u32 && combining_mark == 0x030Au32 -> CanonicalComposition::Composed { scalar_value: 0x00C5u32 },
-        base_scalar == 0x0043u32 && combining_mark == 0x0327u32 -> CanonicalComposition::Composed { scalar_value: 0x00C7u32 },
-        base_scalar == 0x0045u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00C8u32 },
-        base_scalar == 0x0045u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00C9u32 },
-        base_scalar == 0x0045u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00CAu32 },
-        base_scalar == 0x0045u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00CBu32 },
-        base_scalar == 0x0049u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00CCu32 },
-        base_scalar == 0x0049u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00CDu32 },
-        base_scalar == 0x0049u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00CEu32 },
-        base_scalar == 0x0049u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00CFu32 },
-        base_scalar == 0x004Eu32 && combining_mark == 0x0303u32 -> CanonicalComposition::Composed { scalar_value: 0x00D1u32 },
-        base_scalar == 0x004Fu32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00D2u32 },
-        base_scalar == 0x004Fu32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00D3u32 },
-        base_scalar == 0x004Fu32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00D4u32 },
-        base_scalar == 0x004Fu32 && combining_mark == 0x0303u32 -> CanonicalComposition::Composed { scalar_value: 0x00D5u32 },
-        base_scalar == 0x004Fu32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00D6u32 },
-        base_scalar == 0x0055u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00D9u32 },
-        base_scalar == 0x0055u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00DAu32 },
-        base_scalar == 0x0055u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00DBu32 },
-        base_scalar == 0x0055u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00DCu32 },
-        base_scalar == 0x0059u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00DDu32 },
-        base_scalar == 0x0061u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00E0u32 },
-        base_scalar == 0x0061u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00E1u32 },
-        base_scalar == 0x0061u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00E2u32 },
-        base_scalar == 0x0061u32 && combining_mark == 0x0303u32 -> CanonicalComposition::Composed { scalar_value: 0x00E3u32 },
-        base_scalar == 0x0061u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00E4u32 },
-        base_scalar == 0x0061u32 && combining_mark == 0x030Au32 -> CanonicalComposition::Composed { scalar_value: 0x00E5u32 },
-        base_scalar == 0x0063u32 && combining_mark == 0x0327u32 -> CanonicalComposition::Composed { scalar_value: 0x00E7u32 },
-        base_scalar == 0x0065u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00E8u32 },
-        base_scalar == 0x0065u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00E9u32 },
-        base_scalar == 0x0065u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00EAu32 },
-        base_scalar == 0x0065u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00EBu32 },
-        base_scalar == 0x0069u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00ECu32 },
-        base_scalar == 0x0069u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00EDu32 },
-        base_scalar == 0x0069u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00EEu32 },
-        base_scalar == 0x0069u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00EFu32 },
-        base_scalar == 0x006Eu32 && combining_mark == 0x0303u32 -> CanonicalComposition::Composed { scalar_value: 0x00F1u32 },
-        base_scalar == 0x006Fu32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00F2u32 },
-        base_scalar == 0x006Fu32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00F3u32 },
-        base_scalar == 0x006Fu32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00F4u32 },
-        base_scalar == 0x006Fu32 && combining_mark == 0x0303u32 -> CanonicalComposition::Composed { scalar_value: 0x00F5u32 },
-        base_scalar == 0x006Fu32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00F6u32 },
-        base_scalar == 0x0075u32 && combining_mark == 0x0300u32 -> CanonicalComposition::Composed { scalar_value: 0x00F9u32 },
-        base_scalar == 0x0075u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00FAu32 },
-        base_scalar == 0x0075u32 && combining_mark == 0x0302u32 -> CanonicalComposition::Composed { scalar_value: 0x00FBu32 },
-        base_scalar == 0x0075u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00FCu32 },
-        base_scalar == 0x0079u32 && combining_mark == 0x0301u32 -> CanonicalComposition::Composed { scalar_value: 0x00FDu32 },
-        base_scalar == 0x0079u32 && combining_mark == 0x0308u32 -> CanonicalComposition::Composed { scalar_value: 0x00FFu32 },
-        _ -> CanonicalComposition::None
-    };
-    outcome
+    let composed: u32 = |ucd_norm|::compose_canonical_pair(base_scalar, combining_mark);
+    transition composed >= 0x00C0u32 && composed <= 0x00FFu32 {
+        true -> CanonicalComposition::Composed { scalar_value: composed },
+        false -> CanonicalComposition::None
+    }
 }

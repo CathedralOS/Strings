@@ -2,7 +2,10 @@ use {omega}/build/dependency.omg;
 use tests/buffers_test.omg as buffer_tests;
 use tests/encodings_test.omg as encoding_tests;
 use tests/operations_test.omg as operation_tests;
+use tests/stream_test.omg as stream_tests;
+use tests/unicode_ucd_test.omg as unicode_ucd_tests;
 use tests/whatwg_and_simd_test.omg as whatwg_simd_tests;
+use tests/whatwg_conformance_test.omg as whatwg_conformance_tests;
 
 machine build(
     builder: @mutable BuildPlan
@@ -13,4 +16,7 @@ machine build(
     _ = builder.tests.group::<|operation_tests|::OperationTests::run>();
     _ = builder.tests.group::<|buffer_tests|::BufferTests::run>();
     _ = builder.tests.group::<|whatwg_simd_tests|::WhatwgAndSimdTests::run>();
+    _ = builder.tests.group::<|whatwg_conformance_tests|::WhatwgConformanceTests::run>();
+    _ = builder.tests.group::<|stream_tests|::StreamTests::run>();
+    _ = builder.tests.group::<|unicode_ucd_tests|::UnicodeUcdTests::run>();
 }

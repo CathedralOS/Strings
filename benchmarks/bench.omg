@@ -1,0 +1,887 @@
+// Native throughput benchmark for CathedralOS/Strings (`windows_x86_64` / hosted targets).
+// Build and run from repository root:
+//   omega build --build-dir target/bench bench_build.omg
+//   ./target/bench/strings_bench
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg;
+use {system}/console/console.omg;
+use {system}/time/time_host.omg;
+use buffers/writer.omg as buffer_writer;
+use encodings/ascii.omg as ascii_ops;
+use encodings/cjk/gb18030.omg as gb18030_codec;
+use encodings/cjk/shift_jis.omg as shift_jis_codec;
+use encodings/domains.omg as encoding_domains;
+use encodings/single_byte/latin1.omg as latin1_codec;
+use encodings/single_byte/windows1252.omg as windows1252_codec;
+use encodings/stream.omg as stream_codec;
+use encodings/unicode/utf16.omg as utf16_codec;
+use encodings/unicode/utf32.omg as utf32_codec;
+use encodings/unicode/utf8.omg as utf8_codec;
+use operations/simd_scan.omg;
+
+const BUF_64K: u64 = 65536u64;
+const BUF_128K: u64 = 131072u64;
+const BUF_32K: u64 = 32768u64;
+
+machine fill_ascii(
+    target: @mutable [u8],
+    offset: u64
+)
+    requires offset <= target.length
+    reaches none
+    terminates by target.length - offset
+{
+    transition offset < target.length {
+        true -> step(target, offset),
+        false -> {}
+    }
+
+    machine step(
+        target: @mutable [u8],
+        offset: u64
+    )
+        requires offset < target.length
+        reaches none
+        terminates by target.length - offset
+    {
+        // Printable mixed-case ASCII without 0xFF
+        target [offset] = (0x41u64 + (offset % 58u64)) as u8;
+        fill_ascii(target, offset + 1u64);
+    }
+}
+
+machine fill_pattern_2(
+    target: @mutable [u8],
+    offset: u64,
+    b0: u8,
+    b1: u8
+)
+    requires offset <= target.length
+    reaches none
+    terminates by target.length - offset
+{
+    transition target.length >= 2u64 && offset <= target.length - 2u64 {
+        true -> step(target, offset, b0, b1),
+        false -> {}
+    }
+
+    machine step(
+        target: @mutable [u8],
+        offset: u64,
+        b0: u8,
+        b1: u8
+    )
+        requires target.length >= 2u64 && offset <= target.length - 2u64
+        reaches none
+        terminates by target.length - offset
+    {
+        target [offset] = b0;
+        target [offset + 1u64] = b1;
+        fill_pattern_2(target, offset + 2u64, b0, b1);
+    }
+}
+
+machine fill_pattern_3(
+    target: @mutable [u8],
+    offset: u64,
+    b0: u8,
+    b1: u8,
+    b2: u8
+)
+    requires offset <= target.length
+    reaches none
+    terminates by target.length - offset
+{
+    transition target.length >= 3u64 && offset <= target.length - 3u64 {
+        true -> step(target, offset, b0, b1, b2),
+        false -> {}
+    }
+
+    machine step(
+        target: @mutable [u8],
+        offset: u64,
+        b0: u8,
+        b1: u8,
+        b2: u8
+    )
+        requires target.length >= 3u64 && offset <= target.length - 3u64
+        reaches none
+        terminates by target.length - offset
+    {
+        target [offset] = b0;
+        target [offset + 1u64] = b1;
+        target [offset + 2u64] = b2;
+        fill_pattern_3(target, offset + 3u64, b0, b1, b2);
+    }
+}
+
+machine fill_pattern_4(
+    target: @mutable [u8],
+    offset: u64,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8
+)
+    requires offset <= target.length
+    reaches none
+    terminates by target.length - offset
+{
+    transition target.length >= 4u64 && offset <= target.length - 4u64 {
+        true -> step(target, offset, b0, b1, b2, b3),
+        false -> {}
+    }
+
+    machine step(
+        target: @mutable [u8],
+        offset: u64,
+        b0: u8,
+        b1: u8,
+        b2: u8,
+        b3: u8
+    )
+        requires target.length >= 4u64 && offset <= target.length - 4u64
+        reaches none
+        terminates by target.length - offset
+    {
+        target [offset] = b0;
+        target [offset + 1u64] = b1;
+        target [offset + 2u64] = b2;
+        target [offset + 3u64] = b3;
+        fill_pattern_4(target, offset + 4u64, b0, b1, b2, b3);
+    }
+}
+
+machine validate_utf8_pure_scalar(
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    scan_loop(input_bytes, 0u64)
+
+    machine scan_loop(
+        bytes: @[u8],
+        offset: u64
+    ) -> bool8
+        requires offset <= bytes.length
+        reaches none
+        terminates by bytes.length - offset
+    {
+        transition offset < bytes.length {
+            true -> step(bytes, offset),
+            false -> true
+        }
+
+        machine step(
+            bytes: @[u8],
+            offset: u64
+        ) -> bool8
+            requires offset < bytes.length
+            reaches none
+            terminates by bytes.length - offset
+        {
+            let decoded: |utf8_codec|::DecodeScalarResult = |utf8_codec|::decode_utf8_scalar(bytes, offset);
+            let step_len: u64 = match decoded {
+                |utf8_codec|::DecodeScalarResult::Ok { byte_length,.. } -> byte_length,
+                |utf8_codec|::DecodeScalarResult::EndOfInput -> 0u64,
+                |utf8_codec|::DecodeScalarResult::InvalidSequence { .. } -> 0u64
+            };
+            transition step_len > 0u64 && step_len <= bytes.length - offset {
+                true -> scan_loop(bytes, offset + step_len),
+                false -> false
+            }
+        }
+    }
+}
+
+machine print_result(
+    label: @[u8],
+    total_bytes: u64,
+    elapsed_ticks: u64,
+    ticks_per_second: u64,
+    checksum: u64
+)
+    reaches |process|::StandardOutput
+{
+    // Compute MB/s (10^6 bytes/sec) with 1 decimal place:
+    // tenths_mb_per_s = (total_bytes / 100000) * ticks_per_second / elapsed_ticks
+    let safe_ticks: u64 = match elapsed_ticks > 0u64 {
+        true -> elapsed_ticks,
+        false -> 1u64
+    };
+    let units_100k: u64 = total_bytes / 100000u64;
+    let tenths_mb_s: u64 = match ticks_per_second <= 1000000000u64 && units_100k <= 10000000u64 {
+        true -> (units_100k * ticks_per_second) / safe_ticks,
+        false -> 0u64
+    };
+    let whole_mb: u64 = tenths_mb_s / 10u64;
+    let frac_mb: u64 = tenths_mb_s % 10u64;
+
+    mutable line_buf: [u8; 160];
+    mutable cursor: |buffer_writer|::BufferCursor = |buffer_writer|::cursor_new();
+    _ = |buffer_writer|::write_bytes(@mutable line_buf[..], @mutable cursor, label);
+    _ = |buffer_writer|::write_bytes(@mutable line_buf[..], @mutable cursor, ": ");
+    _ = |buffer_writer|::write_u64(@mutable line_buf[..], @mutable cursor, whole_mb);
+    _ = |buffer_writer|::write_byte(@mutable line_buf[..], @mutable cursor, 0x2Eu8);
+    _ = |buffer_writer|::write_u64(@mutable line_buf[..], @mutable cursor, frac_mb);
+    _ = |buffer_writer|::write_bytes(@mutable line_buf[..], @mutable cursor, " MB/s  (chk=");
+    _ = |buffer_writer|::write_u64(@mutable line_buf[..], @mutable cursor, checksum & 0xFFFFu64);
+    _ = |buffer_writer|::write_bytes(@mutable line_buf[..], @mutable cursor, ")");
+    let written: u64 = match cursor.length <= line_buf.length {
+        true -> cursor.length,
+        false -> line_buf.length
+    };
+    |console|::Console::write_line(@line_buf[0u64..written]);
+}
+
+machine run_stream_4k(
+    encoding: |encoding_domains|::EncodingId,
+    input: @[u8],
+    output: @mutable [u8]
+) -> u64
+    reaches none
+{
+    mutable dec: |stream_codec|::StreamDecoder = |stream_codec|::decoder_new(encoding);
+    loop (@mutable dec, input, 0u64, output, 0u64)
+
+    machine loop(
+        dec: @mutable |stream_codec|::StreamDecoder,
+        input: @[u8],
+        in_off: u64,
+        output: @mutable [u8],
+        out_off: u64
+    ) -> u64
+        requires in_off <= input.length && out_off <= output.length
+        reaches none
+        terminates by input.length - in_off
+    {
+        transition in_off == input.length {
+            true -> out_off,
+            false -> step(dec, input, in_off, output, out_off)
+        }
+
+        machine step(
+            dec: @mutable |stream_codec|::StreamDecoder,
+            input: @[u8],
+            in_off: u64,
+            output: @mutable [u8],
+            out_off: u64
+        ) -> u64
+            requires in_off < input.length && out_off <= output.length
+            reaches none
+            terminates by input.length - in_off
+        {
+            let rem: u64 = input.length - in_off;
+            let chunk_len: u64 = match rem > 4096u64 {
+                true -> 4096u64,
+                false -> rem
+            };
+            let is_last: bool8 = in_off + chunk_len == input.length;
+            let total_out: u64 = output.length;
+            let step_res: |stream_codec|::StreamStep = |stream_codec|::decode_chunk(
+                dec,
+                @input[in_off..(in_off + chunk_len)],
+                is_last,
+                |encoding_domains|::TranscodeMode::Strict,
+                @mutable output[out_off..total_out]
+            );
+            let adv_in: u64 = match step_res.bytes_read > 0u64 && step_res.bytes_read <= rem {
+                true -> step_res.bytes_read,
+                false -> chunk_len
+            };
+            let adv_out: u64 = match step_res.bytes_written <= total_out - out_off {
+                true -> step_res.bytes_written,
+                false -> 0u64
+            };
+            loop (dec, input, in_off + adv_in, output, out_off + adv_out)
+        }
+    }
+}
+
+public machine main()
+    reaches |process|::StandardOutput, |time_host|::TimeHost, |process_exit|::ProcessExit
+{
+    let freq: u64 = |time_host|::TimeHost::monotonic_ticks_per_second();
+    |console|::Console::write_line("=== CathedralOS/Strings Native SIMD Throughput Benchmarks (windows_x86_64) ===");
+
+    mutable ascii_buf: [u8; 65536];
+    mutable scratch_128k: [u8; 131072];
+    mutable scratch_64k: [u8; 65536];
+
+    // 1. ASCII scan & search & case fold (4000 iters = 262.1 MB)
+    fill_ascii(@mutable ascii_buf[..], 0u64);
+    let t0: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c0: u64 = bench_is_ascii(@ascii_buf[..], 4000u64, 0u64);
+    let t1: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("ascii_is_ascii (AVX2 32B)        ", BUF_64K * 4000u64, t1 -| t0, freq, c0);
+
+    ascii_buf[65535u64] = 0x7Eu8;
+    let t2: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c1: u64 = bench_find_byte(@ascii_buf[..], 0x7Eu8, 4000u64, 0u64);
+    let t3: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("find_byte_simd (AVX2 32B)        ", BUF_64K * 4000u64, t3 -| t2, freq, c1);
+    ascii_buf[65535u64] = 0x41u8;
+
+    let t4: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c2: u64 = bench_to_lower(@ascii_buf[..], @mutable scratch_64k[..], 2000u64, 0u64);
+    let t5: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("to_ascii_lower_bytes (AVX2 32B)  ", BUF_64K * 2000u64, t5 -| t4, freq, c2);
+
+    // 2. UTF-8 validation: ASCII vs dense 3B CJK vs dense 4B Emoji (Keiser-Lemire SIMD vs pure scalar)
+    let t6: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c3: u64 = bench_validate_utf8(@ascii_buf[..], 4000u64, 0u64);
+    let t7: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("validate_utf8 ASCII (KL AVX2)    ", BUF_64K * 4000u64, t7 -| t6, freq, c3);
+
+    // Reuse scratch_64k for dense 3B CJK ("漢" E6 BC A2, 65535 bytes = 21845 scalars)
+    fill_pattern_3(@mutable scratch_64k[0u64..65535u64], 0u64, 0xE6u8, 0xBCu8, 0xA2u8);
+    let t8: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c4: u64 = bench_validate_utf8(@scratch_64k[0u64..65535u64], 2000u64, 0u64);
+    let t9: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("validate_utf8 CJK 3B (KL AVX2)   ", 65535u64 * 2000u64, t9 -| t8, freq, c4);
+
+    let t10: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c5: u64 = bench_validate_utf8_scalar(@scratch_64k[0u64..65535u64], 200u64, 0u64);
+    let t11: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("validate_utf8 CJK 3B (scalar)    ", 65535u64 * 200u64, t11 -| t10, freq, c5);
+
+    let t12: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c6: u64 = bench_count_utf8(@scratch_64k[0u64..65535u64], 2000u64, 0u64);
+    let t13: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("count_utf8_scalars CJK (fused)   ", 65535u64 * 2000u64, t13 -| t12, freq, c6);
+
+    // Dense 4B Emoji (F0 9F 98 80)
+    fill_pattern_4(@mutable scratch_64k[..], 0u64, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8);
+    let t14: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c7: u64 = bench_validate_utf8(@scratch_64k[..], 2000u64, 0u64);
+    let t15: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("validate_utf8 Emoji 4B (KL AVX2) ", BUF_64K * 2000u64, t15 -| t14, freq, c7);
+
+    // 3. UTF-8 <-> UTF-16LE (ASCII, AVX2 32B<->64B widen & 32B->16B narrow)
+    let t16: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c8: u64 = bench_utf8_to_utf16le(@ascii_buf[..], @mutable scratch_128k[..], 2000u64, 0u64);
+    let t17: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("utf8_to_utf16_le ASCII (AVX2)    ", BUF_64K * 2000u64, t17 -| t16, freq, c8);
+
+    let t18: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c9: u64 = bench_utf16le_to_utf8(@scratch_128k[..], @mutable scratch_64k[..], 2000u64, 0u64);
+    let t19: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("utf16_le_to_utf8 ASCII (AVX2)    ", BUF_128K * 2000u64, t19 -| t18, freq, c9);
+
+    // 4. UTF-8 <-> UTF-32LE (ASCII, SIMD widen & AVX2 64B->16B narrow)
+    let t20: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c10: u64 = bench_utf8_to_utf32le(@ascii_buf[0u64..BUF_32K], @mutable scratch_128k[..], 2000u64, 0u64);
+    let t21: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("utf8_to_utf32_le ASCII (SIMD)    ", BUF_32K * 2000u64, t21 -| t20, freq, c10);
+
+    let t22: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c11: u64 = bench_utf32le_to_utf8(@scratch_128k[..], @mutable scratch_64k[0u64..BUF_32K], 2000u64, 0u64);
+    let t23: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("utf32_le_to_utf8 ASCII (AVX2)    ", BUF_128K * 2000u64, t23 -| t22, freq, c11);
+
+    // 5. Latin-1, Windows-1252, Shift_JIS, GB18030
+    let t24: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c12: u64 = bench_latin1(@ascii_buf[..], @mutable scratch_128k[..], 2000u64, 0u64);
+    let t25: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("latin1_to_utf8 ASCII (SIMD)      ", BUF_64K * 2000u64, t25 -| t24, freq, c12);
+
+    fill_pattern_2(@mutable scratch_64k[..], 0u64, 0x41u8, 0xE9u8);
+    let t26: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c13: u64 = bench_win1252(@scratch_64k[..], @mutable scratch_128k[..], 500u64, 0u64);
+    let t27: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("windows1252_to_utf8 (50% nonASC) ", BUF_64K * 500u64, t27 -| t26, freq, c13);
+
+    // Shift_JIS dense Japanese ("あ" = 0x82 0xA0)
+    fill_pattern_2(@mutable scratch_64k[..], 0u64, 0x82u8, 0xA0u8);
+    let t28: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c14: u64 = bench_shift_jis(@scratch_64k[..], @mutable scratch_128k[..], 400u64, 0u64);
+    let t29: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("shift_jis_to_utf8 (dense 2B JP)  ", BUF_64K * 400u64, t29 -| t28, freq, c14);
+
+    // GB18030 dense Chinese ("中" = 0xD6 0xD0)
+    fill_pattern_2(@mutable scratch_64k[..], 0u64, 0xD6u8, 0xD0u8);
+    let t30: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c15: u64 = bench_gb18030(@scratch_64k[..], @mutable scratch_128k[..], 400u64, 0u64);
+    let t31: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("gb18030_to_utf8 (dense 2B ZH)    ", BUF_64K * 400u64, t31 -| t30, freq, c15);
+
+    // 6. Streaming chunked decode (4 KB chunks)
+    let t32: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c16: u64 = bench_stream(|encoding_domains|::EncodingId::Utf8, @ascii_buf[..], @mutable scratch_128k[..], 1000u64, 0u64);
+    let t33: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("stream_decode UTF-8 ASCII (4KB)  ", BUF_64K * 1000u64, t33 -| t32, freq, c16);
+
+    fill_pattern_2(@mutable scratch_64k[..], 0u64, 0x82u8, 0xA0u8);
+    let t34: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let c17: u64 = bench_stream(|encoding_domains|::EncodingId::ShiftJis, @scratch_64k[..], @mutable scratch_128k[..], 400u64, 0u64);
+    let t35: u64 = |time_host|::TimeHost::monotonic_ticks();
+    print_result("stream_decode Shift_JIS (4KB)    ", BUF_64K * 400u64, t35 -| t34, freq, c17);
+
+    |process_exit|::ProcessExit::exit_process(0i32);
+
+    machine bench_is_ascii(
+        bytes: @[u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let add: u64 = match |ascii_ops|::is_ascii(bytes) {
+                true -> 1u64,
+                false -> 0u64
+            };
+            bench_is_ascii(bytes, iters - 1u64, acc +% add)
+        }
+    }
+
+    machine bench_find_byte(
+        bytes: @[u8],
+        needle: u8,
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, needle, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            needle: u8,
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let pos: u64 = |simd_scan|::find_byte_simd(bytes, needle, 0u64);
+            bench_find_byte(bytes, needle, iters - 1u64, acc +% pos)
+        }
+    }
+
+    machine bench_to_lower(
+        bytes: @[u8],
+        out: @mutable [u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, out, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            out: @mutable [u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let ok: bool8 = |ascii_ops|::to_ascii_lower_bytes(bytes, out);
+            let add: u64 = match ok {
+                true -> 1u64,
+                false -> 0u64
+            };
+            bench_to_lower(bytes, out, iters - 1u64, acc +% add)
+        }
+    }
+
+    machine bench_validate_utf8(
+        bytes: @[u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let add: u64 = match |utf8_codec|::validate_utf8(bytes) {
+                true -> 1u64,
+                false -> 0u64
+            };
+            bench_validate_utf8(bytes, iters - 1u64, acc +% add)
+        }
+    }
+
+    machine bench_validate_utf8_scalar(
+        bytes: @[u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let add: u64 = match validate_utf8_pure_scalar(bytes) {
+                true -> 1u64,
+                false -> 0u64
+            };
+            bench_validate_utf8_scalar(bytes, iters - 1u64, acc +% add)
+        }
+    }
+
+    machine bench_count_utf8(
+        bytes: @[u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let cnt: u64 = |utf8_codec|::count_utf8_scalars(bytes);
+            bench_count_utf8(bytes, iters - 1u64, acc +% cnt)
+        }
+    }
+
+    machine bench_utf8_to_utf16le(
+        bytes: @[u8],
+        out: @mutable [u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, out, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            out: @mutable [u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let written: u64 = match |utf16_codec|::utf8_to_utf16_le(bytes, |encoding_domains|::TranscodeMode::Strict, out) {
+                |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> written_length,
+                _ -> 0u64
+            };
+            bench_utf8_to_utf16le(bytes, out, iters - 1u64, acc +% written)
+        }
+    }
+
+    machine bench_utf16le_to_utf8(
+        bytes: @[u8],
+        out: @mutable [u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, out, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            out: @mutable [u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let written: u64 = match |utf16_codec|::utf16_le_to_utf8(bytes, |encoding_domains|::TranscodeMode::Strict, out) {
+                |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> written_length,
+                _ -> 0u64
+            };
+            bench_utf16le_to_utf8(bytes, out, iters - 1u64, acc +% written)
+        }
+    }
+
+    machine bench_utf8_to_utf32le(
+        bytes: @[u8],
+        out: @mutable [u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, out, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            out: @mutable [u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let written: u64 = match |utf32_codec|::utf8_to_utf32_le(bytes, |encoding_domains|::TranscodeMode::Strict, out) {
+                |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> written_length,
+                _ -> 0u64
+            };
+            bench_utf8_to_utf32le(bytes, out, iters - 1u64, acc +% written)
+        }
+    }
+
+    machine bench_utf32le_to_utf8(
+        bytes: @[u8],
+        out: @mutable [u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, out, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            out: @mutable [u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let written: u64 = match |utf32_codec|::utf32_le_to_utf8(bytes, |encoding_domains|::TranscodeMode::Strict, out) {
+                |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> written_length,
+                _ -> 0u64
+            };
+            bench_utf32le_to_utf8(bytes, out, iters - 1u64, acc +% written)
+        }
+    }
+
+    machine bench_latin1(
+        bytes: @[u8],
+        out: @mutable [u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, out, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            out: @mutable [u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let written: u64 = match |latin1_codec|::latin1_to_utf8(bytes, out) {
+                |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> written_length,
+                _ -> 0u64
+            };
+            bench_latin1(bytes, out, iters - 1u64, acc +% written)
+        }
+    }
+
+    machine bench_win1252(
+        bytes: @[u8],
+        out: @mutable [u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, out, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            out: @mutable [u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let written: u64 = match |windows1252_codec|::web_windows1252_to_utf8(bytes, out) {
+                |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> written_length,
+                _ -> 0u64
+            };
+            bench_win1252(bytes, out, iters - 1u64, acc +% written)
+        }
+    }
+
+    machine bench_shift_jis(
+        bytes: @[u8],
+        out: @mutable [u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, out, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            out: @mutable [u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let written: u64 = match |shift_jis_codec|::shift_jis_to_utf8(bytes, |encoding_domains|::TranscodeMode::Strict, out) {
+                |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> written_length,
+                _ -> 0u64
+            };
+            bench_shift_jis(bytes, out, iters - 1u64, acc +% written)
+        }
+    }
+
+    machine bench_gb18030(
+        bytes: @[u8],
+        out: @mutable [u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(bytes, out, iters, acc)
+        }
+
+        machine step(
+            bytes: @[u8],
+            out: @mutable [u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let written: u64 = match |gb18030_codec|::gb18030_to_utf8(bytes, |encoding_domains|::TranscodeMode::Strict, out) {
+                |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> written_length,
+                _ -> 0u64
+            };
+            bench_gb18030(bytes, out, iters - 1u64, acc +% written)
+        }
+    }
+
+    machine bench_stream(
+        encoding: |encoding_domains|::EncodingId,
+        bytes: @[u8],
+        out: @mutable [u8],
+        iters: u64,
+        acc: u64
+    ) -> u64
+        reaches none
+        terminates by iters
+    {
+        transition iters == 0u64 {
+            true -> acc,
+            false -> step(encoding, bytes, out, iters, acc)
+        }
+
+        machine step(
+            encoding: |encoding_domains|::EncodingId,
+            bytes: @[u8],
+            out: @mutable [u8],
+            iters: u64,
+            acc: u64
+        ) -> u64
+            requires iters > 0u64
+            reaches none
+            terminates by iters
+        {
+            let written: u64 = run_stream_4k(encoding, bytes, out);
+            bench_stream(encoding, bytes, out, iters - 1u64, acc +% written)
+        }
+    }
+}

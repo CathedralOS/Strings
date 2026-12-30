@@ -19,6 +19,7 @@ use encodings/single_byte/koi8_r.omg as koi8_r_codec;
 use encodings/single_byte/windows1251.omg as windows1251_codec;
 use encodings/single_byte/windows874.omg as windows874_codec;
 use encodings/unicode/utf16.omg as utf16_codec;
+use encodings/unicode/utf32.omg as utf32_codec;
 use encodings/unicode/utf8.omg as utf8_codec;
 use operations/search.omg as search_ops;
 use operations/simd_scan.omg;
@@ -407,13 +408,15 @@ public machine test_all_whatwg_cjk_and_misc_encodings()
     );
 
     // 5. GB18030: "中文" + 4-byte supplementary emoji U+1F600 (94 39 FC 36) full lossless round-trip!
+    // Per WHATWG §10.1, GBK's decoder is GB18030's decoder while GBK's encoder is 1/2-byte only.
     let gb18030_sample: [u8; 8] = [0xD6u8, 0xD0u8, 0xCEu8, 0xC4u8, 0x94u8, 0x39u8, 0xFCu8, 0x36u8];
     let gb18030_utf8: [u8; 10] = [
         0xE4u8, 0xB8u8, 0xADu8, 0xE6u8, 0x96u8, 0x87u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8
     ];
     require_true(|gb18030_codec|::validate_gb18030(@gb18030_sample[..]));
     require_true(|gb18030_codec|::admit_gb18030(@gb18030_sample[..]) in |encoding_domains|::AdmittedGb18030::Valid);
-    require_true(!|gbk_codec|::validate_gbk(@gb18030_sample[..]));
+    require_true(|gbk_codec|::validate_gbk(@gb18030_sample[..]));
+    require_true(|gbk_codec|::utf8_to_gbk(@gb18030_utf8[..], |encoding_domains|::TranscodeMode::Strict, @mutable encoded_out[..]) in |encoding_domains|::TranscodeResult::InvalidInput);
     require_true(
         match |gb18030_codec|::gb18030_to_utf8(@gb18030_sample[..], |encoding_domains|::TranscodeMode::Strict, @mutable utf8_out[..]) {
             |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } ->
@@ -746,4 +749,286 @@ public machine test_iso2022_recovery()
     require_true(|iso_2022_jp_codec|::validate_iso_2022_jp("\x1b(I!\x1b(J~"));
     mutable output: [u8; 2];
     require_true(|iso_2022_jp_codec|::iso_2022_jp_to_utf8("\x1b(B\x1b(B", |encoding_domains|::TranscodeMode::Lossy, @mutable output[..]) in |encoding_domains|::TranscodeResult::BufferTooSmall);
+}
+
+public machine test_simd_utf8_utf16_utf32_exhaustive()
+    satisfies WhatwgAndSimdTests::run
+    crashes? Trap
+{
+    // Dense multi-byte UTF-8 crossing 16B, 32B, 48B, and 64B boundaries:
+    // 25 copies of 3-byte CJK "漢" (E6 BC A2) = 75 bytes -> 25 scalars
+    mutable cjk_buf: [u8; 75];
+    fill_pattern_3(@mutable cjk_buf[..], 0u64, 0xE6u8, 0xBCu8, 0xA2u8);
+    require_true(|utf8_codec|::validate_utf8(@cjk_buf[..]));
+    require_true(|utf8_codec|::count_utf8_scalars(@cjk_buf[..]) == 25u64);
+
+    // 19 copies of 4-byte emoji U+1F600 (F0 9F 98 80) = 76 bytes -> 19 scalars
+    mutable emoji_buf: [u8; 76];
+    fill_pattern_4(@mutable emoji_buf[..], 0u64, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8);
+    require_true(|utf8_codec|::validate_utf8(@emoji_buf[..]));
+    require_true(|utf8_codec|::count_utf8_scalars(@emoji_buf[..]) == 19u64);
+
+    // Valid split right across byte 31/32 and 15/16 boundaries (pad + 4-byte emoji + ASCII)
+    mutable split_buf: [u8; 68];
+    fill_byte(@mutable split_buf[..], 0u64, 0x41u8);
+    // Put 4-byte emoji at offset 29..33 (straddling 32B boundary!)
+    split_buf[29u64] = 0xF0u8;
+    split_buf[30u64] = 0x9Fu8;
+    split_buf[31u64] = 0x98u8;
+    split_buf[32u64] = 0x80u8;
+    // Put 3-byte Euro at offset 14..17 (straddling 16B boundary!)
+    split_buf[14u64] = 0xE2u8;
+    split_buf[15u64] = 0x82u8;
+    split_buf[16u64] = 0xACu8;
+    // 68 bytes = 61 ASCII + 1 Euro (3B) + 1 Emoji (4B) = 63 scalars
+    require_true(|utf8_codec|::validate_utf8(@split_buf[..]));
+    require_true(|utf8_codec|::count_utf8_scalars(@split_buf[..]) == 63u64);
+
+    // Test every invalid UTF-8 class straddling the 32B boundary (offset 30/31/32):
+    // 1. Overlong 2-byte (C0 80)
+    mutable bad_buf: [u8; 64];
+    fill_byte(@mutable bad_buf[..], 0u64, 0x41u8);
+    bad_buf[31u64] = 0xC0u8;
+    bad_buf[32u64] = 0x80u8;
+    require_true(!|utf8_codec|::validate_utf8(@bad_buf[..]));
+
+    // 2. Overlong 3-byte (E0 9F BF)
+    bad_buf[31u64] = 0xE0u8;
+    bad_buf[32u64] = 0x9Fu8;
+    bad_buf[33u64] = 0xBFu8;
+    require_true(!|utf8_codec|::validate_utf8(@bad_buf[..]));
+
+    // 3. UTF-16 surrogate in UTF-8 (ED A0 80)
+    bad_buf[31u64] = 0xEDu8;
+    bad_buf[32u64] = 0xA0u8;
+    bad_buf[33u64] = 0x80u8;
+    require_true(!|utf8_codec|::validate_utf8(@bad_buf[..]));
+
+    // 4. Overlong 4-byte (F0 8F BF BF)
+    bad_buf[30u64] = 0xF0u8;
+    bad_buf[31u64] = 0x8Fu8;
+    bad_buf[32u64] = 0xBFu8;
+    bad_buf[33u64] = 0xBFu8;
+    require_true(!|utf8_codec|::validate_utf8(@bad_buf[..]));
+
+    // 5. Above U+10FFFF (F4 90 80 80)
+    bad_buf[30u64] = 0xF4u8;
+    bad_buf[31u64] = 0x90u8;
+    bad_buf[32u64] = 0x80u8;
+    bad_buf[33u64] = 0x80u8;
+    require_true(!|utf8_codec|::validate_utf8(@bad_buf[..]));
+
+    // 6. Truncated 3-byte sequence at exact 32-byte block EOF
+    mutable trunc_32: [u8; 32];
+    fill_byte(@mutable trunc_32[..], 0u64, 0x41u8);
+    trunc_32[30u64] = 0xE2u8;
+    trunc_32[31u64] = 0x82u8;
+    require_true(!|utf8_codec|::validate_utf8(@trunc_32[..]));
+    // Scalar count on invalid UTF-8 still matches exact decoder replacement count: 30 ASCII + 1 invalid (2B) = 31
+    require_true(|utf8_codec|::count_utf8_scalars(@trunc_32[..]) == 31u64);
+
+    // 7. Truncated sequence followed by 32 bytes of pure ASCII (tests prev_incomplete carry into ASCII fast skip!)
+    mutable carry_64: [u8; 64];
+    fill_byte(@mutable carry_64[..], 0u64, 0x41u8);
+    carry_64[31u64] = 0xC3u8;
+    require_true(!|utf8_codec|::validate_utf8(@carry_64[..]));
+
+    // SIMD UTF-16LE/BE 64B+ AVX2/SSSE3 widen & narrow round-trip (72B ASCII + Euro + Emoji = 79B UTF-8)
+    mutable wide_utf8: [u8; 79];
+    fill_byte(@mutable wide_utf8[..], 0u64, 0x41u8);
+    fill_ascii_ramp(@mutable wide_utf8[0u64..72u64], 0u64);
+    wide_utf8[72u64] = 0xE2u8;
+    wide_utf8[73u64] = 0x82u8;
+    wide_utf8[74u64] = 0xACu8;
+    wide_utf8[75u64] = 0xF0u8;
+    wide_utf8[76u64] = 0x9Fu8;
+    wide_utf8[77u64] = 0x98u8;
+    wide_utf8[78u64] = 0x80u8;
+    // 72 ASCII -> 144B UTF-16, Euro -> 2B, Emoji -> 4B = 150B UTF-16
+    mutable wide_utf16: [u8; 160];
+    mutable wide_back: [u8; 96];
+    require_true(
+        match |utf16_codec|::utf8_to_utf16_le(@wide_utf8[..], |encoding_domains|::TranscodeMode::Strict, @mutable wide_utf16[..]) {
+            |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } -> written_length == 150u64 && !had_replacements,
+            _ -> false
+        }
+    );
+    require_true(|utf16_codec|::validate_utf16_le(@wide_utf16[0u64..150u64]));
+    require_true(
+        match |utf16_codec|::utf16_le_to_utf8(@wide_utf16[0u64..150u64], |encoding_domains|::TranscodeMode::Strict, @mutable wide_back[..]) {
+            |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } ->
+                written_length == 79u64 && !had_replacements && |slice_ops|::bytes_equal(@wide_back[0u64..79u64], @wide_utf8[..]),
+            _ -> false
+        }
+    );
+    require_true(
+        match |utf16_codec|::utf8_to_utf16_be(@wide_utf8[..], |encoding_domains|::TranscodeMode::Strict, @mutable wide_utf16[..]) {
+            |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } -> written_length == 150u64 && !had_replacements,
+            _ -> false
+        }
+    );
+    require_true(|utf16_codec|::validate_utf16_be(@wide_utf16[0u64..150u64]));
+    require_true(
+        match |utf16_codec|::utf16_be_to_utf8(@wide_utf16[0u64..150u64], |encoding_domains|::TranscodeMode::Strict, @mutable wide_back[..]) {
+            |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } ->
+                written_length == 79u64 && !had_replacements && |slice_ops|::bytes_equal(@wide_back[0u64..79u64], @wide_utf8[..]),
+            _ -> false
+        }
+    );
+
+    // SIMD UTF-32LE/BE 296B (74 scalars x 4B) validate, narrow (64B AVX2 & 16B), and widen round-trip
+    mutable wide_utf32: [u8; 320];
+    require_true(
+        match |utf32_codec|::utf8_to_utf32_le(@wide_utf8[..], |encoding_domains|::TranscodeMode::Strict, @mutable wide_utf32[..]) {
+            |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } -> written_length == 296u64 && !had_replacements,
+            _ -> false
+        }
+    );
+    require_true(|utf32_codec|::validate_utf32_le(@wide_utf32[0u64..296u64]));
+    require_true(
+        match |utf32_codec|::utf32_le_to_utf8(@wide_utf32[0u64..296u64], |encoding_domains|::TranscodeMode::Strict, @mutable wide_back[..]) {
+            |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } ->
+                written_length == 79u64 && !had_replacements && |slice_ops|::bytes_equal(@wide_back[0u64..79u64], @wide_utf8[..]),
+            _ -> false
+        }
+    );
+    require_true(
+        match |utf32_codec|::utf8_to_utf32_be(@wide_utf8[..], |encoding_domains|::TranscodeMode::Strict, @mutable wide_utf32[..]) {
+            |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } -> written_length == 296u64 && !had_replacements,
+            _ -> false
+        }
+    );
+    require_true(|utf32_codec|::validate_utf32_be(@wide_utf32[0u64..296u64]));
+    require_true(
+        match |utf32_codec|::utf32_be_to_utf8(@wide_utf32[0u64..296u64], |encoding_domains|::TranscodeMode::Strict, @mutable wide_back[..]) {
+            |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } ->
+                written_length == 79u64 && !had_replacements && |slice_ops|::bytes_equal(@wide_back[0u64..79u64], @wide_utf8[..]),
+            _ -> false
+        }
+    );
+
+    machine fill_byte(
+        target: @mutable [u8],
+        offset: u64,
+        value: u8
+    )
+        requires offset <= target.length
+        reaches none
+        terminates by target.length - offset
+    {
+        transition offset < target.length {
+            true -> step_byte(target, offset, value),
+            false -> {}
+        }
+
+        machine step_byte(
+            target: @mutable [u8],
+            offset: u64,
+            value: u8
+        )
+            requires offset < target.length
+            reaches none
+            terminates by target.length - offset
+        {
+            target [offset] = value;
+            fill_byte(target, offset + 1u64, value);
+        }
+    }
+
+    machine fill_pattern_3(
+        target: @mutable [u8],
+        offset: u64,
+        b0: u8,
+        b1: u8,
+        b2: u8
+    )
+        requires offset <= target.length
+        reaches none
+        terminates by target.length - offset
+    {
+        transition target.length >= 3u64 && offset <= target.length - 3u64 {
+            true -> step_3(target, offset, b0, b1, b2),
+            false -> {}
+        }
+
+        machine step_3(
+            target: @mutable [u8],
+            offset: u64,
+            b0: u8,
+            b1: u8,
+            b2: u8
+        )
+            requires target.length >= 3u64 && offset <= target.length - 3u64
+            reaches none
+            terminates by target.length - offset
+        {
+            target [offset] = b0;
+            target [offset + 1u64] = b1;
+            target [offset + 2u64] = b2;
+            fill_pattern_3(target, offset + 3u64, b0, b1, b2);
+        }
+    }
+
+    machine fill_pattern_4(
+        target: @mutable [u8],
+        offset: u64,
+        b0: u8,
+        b1: u8,
+        b2: u8,
+        b3: u8
+    )
+        requires offset <= target.length
+        reaches none
+        terminates by target.length - offset
+    {
+        transition target.length >= 4u64 && offset <= target.length - 4u64 {
+            true -> step_4(target, offset, b0, b1, b2, b3),
+            false -> {}
+        }
+
+        machine step_4(
+            target: @mutable [u8],
+            offset: u64,
+            b0: u8,
+            b1: u8,
+            b2: u8,
+            b3: u8
+        )
+            requires target.length >= 4u64 && offset <= target.length - 4u64
+            reaches none
+            terminates by target.length - offset
+        {
+            target [offset] = b0;
+            target [offset + 1u64] = b1;
+            target [offset + 2u64] = b2;
+            target [offset + 3u64] = b3;
+            fill_pattern_4(target, offset + 4u64, b0, b1, b2, b3);
+        }
+    }
+
+    machine fill_ascii_ramp(
+        target: @mutable [u8],
+        offset: u64
+    )
+        requires offset <= target.length
+        reaches none
+        terminates by target.length - offset
+    {
+        transition offset < target.length {
+            true -> step_ramp(target, offset),
+            false -> {}
+        }
+
+        machine step_ramp(
+            target: @mutable [u8],
+            offset: u64
+        )
+            requires offset < target.length
+            reaches none
+            terminates by target.length - offset
+        {
+            target [offset] = (0x20u64 + (offset % 95u64)) as u8;
+            fill_ascii_ramp(target, offset + 1u64);
+        }
+    }
 }

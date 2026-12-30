@@ -1,0 +1,570 @@
+// WHATWG conformance & WPT malformed-sequence/prepend-byte regression suite (`reaches none`).
+// Verifies registry WHATWG web-Windows-1252 dispatch, WPT error-recovery vectors across all 7 CJK
+// codecs + UTF-8/UTF-16, and exhaustive 256-byte checksum parity over all 27 WHATWG single-byte tables.
+use {omega}/language/core/collections/slice.omg as slice_ops;
+use encodings/cjk/big5.omg as big5_codec;
+use encodings/cjk/euc_jp.omg as euc_jp_codec;
+use encodings/cjk/euc_kr.omg as euc_kr_codec;
+use encodings/cjk/gb18030.omg as gb18030_codec;
+use encodings/cjk/gbk.omg as gbk_codec;
+use encodings/cjk/iso_2022_jp.omg as iso_2022_jp_codec;
+use encodings/cjk/shift_jis.omg as shift_jis_codec;
+use encodings/domains.omg as encoding_domains;
+use encodings/registry.omg as encoding_registry;
+use encodings/single_byte/cp437.omg as cp437_codec;
+use encodings/single_byte/latin1.omg as latin1_codec;
+use encodings/single_byte/windows1252.omg as windows1252_codec;
+use encodings/unicode/utf16.omg as utf16_codec;
+use encodings/unicode/utf8.omg as utf8_codec;
+
+const FNV_OFFSET_BASIS: u64 = 0xCBF29CE484222325u64;
+const FNV_PRIME: u64 = 0x00000100000001B3u64;
+
+public trait WhatwgConformanceTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine require_true(
+    condition: bool8
+)
+    crashes? Trap
+    ensures condition
+{
+    transition condition {
+        true -> {},
+        false -> crash_trap()
+    }
+
+    machine crash_trap()
+        crashes? Trap
+        ensures false
+    {
+        crash Trap;
+    }
+}
+
+machine fnv_mix_u32(
+    current_hash: u64,
+    value: u32
+) -> u64
+    reaches none
+{
+    let step_zero: u64 = (current_hash ^ ((value & 0xFFu32) as u64)) *% FNV_PRIME;
+    let step_one: u64 = (step_zero ^ (((value >> 8u32) & 0xFFu32) as u64)) *% FNV_PRIME;
+    let step_two: u64 = (step_one ^ (((value >> 16u32) & 0xFFu32) as u64)) *% FNV_PRIME;
+    (step_two ^ (((value >> 24u32) & 0xFFu32) as u64)) *% FNV_PRIME
+}
+
+machine assert_lossy_bytes(
+    result: |encoding_domains|::TranscodeResult,
+    buffer: @[u8],
+    expected: @[u8],
+    expect_replacements: bool8
+) -> bool8
+    reaches none
+{
+    transition result {
+        |encoding_domains|::TranscodeResult::Ok { written_length, had_replacements } ->
+            check_ok(buffer, expected, written_length, had_replacements, expect_replacements),
+        |encoding_domains|::TranscodeResult::InvalidInput { .. } -> false,
+        |encoding_domains|::TranscodeResult::BufferTooSmall -> false
+    }
+
+    machine check_ok(
+        buffer: @[u8],
+        expected: @[u8],
+        written_length: u64,
+        had_replacements: bool8,
+        expect_replacements: bool8
+    ) -> bool8
+        reaches none
+    {
+        transition written_length == expected.length && written_length <= buffer.length && had_replacements == expect_replacements {
+            true -> |slice_ops|::bytes_equal(@buffer[0u64..written_length], expected),
+            false -> false
+        }
+    }
+}
+
+machine assert_strict_invalid(
+    result: |encoding_domains|::TranscodeResult
+) -> bool8
+    reaches none
+{
+    transition result {
+        |encoding_domains|::TranscodeResult::InvalidInput { .. } -> true,
+        |encoding_domains|::TranscodeResult::Ok { .. } -> false,
+        |encoding_domains|::TranscodeResult::BufferTooSmall -> false
+    }
+}
+
+public machine test_registry_web_windows1252_vs_strict()
+    satisfies WhatwgConformanceTests::run
+    crashes? Trap
+{
+    // WHATWG §9: bytes 0x81, 0x8D, 0x8F, 0x90, 0x9D decode to U+0081..U+009D in web/WHATWG Windows-1252,
+    // while strict code-page windows1252_to_utf8 rejects them.
+    let c1_controls: [u8; 5] = [0x81u8, 0x8Du8, 0x8Fu8, 0x90u8, 0x9Du8];
+    let expected_utf8: [u8; 10] = [
+        0xC2u8, 0x81u8, 0xC2u8, 0x8Du8, 0xC2u8, 0x8Fu8, 0xC2u8, 0x90u8, 0xC2u8, 0x9Du8
+    ];
+    mutable out_web: [u8; 16];
+    mutable out_strict: [u8; 16];
+
+    let direct_strict: |encoding_domains|::TranscodeResult = |windows1252_codec|::windows1252_to_utf8(
+        @c1_controls[..],
+        |encoding_domains|::TranscodeMode::Strict,
+        @mutable out_strict[..]
+    );
+    let registry_valid: bool8 = |encoding_registry|::validate_by_encoding(|encoding_domains|::EncodingId::Windows1252, @c1_controls[..]);
+    let registry_web: |encoding_domains|::TranscodeResult = |encoding_registry|::decode_to_utf8_by_encoding(
+        |encoding_domains|::EncodingId::Windows1252,
+        @c1_controls[..],
+        |encoding_domains|::TranscodeMode::Strict,
+        @mutable out_web[..]
+    );
+    require_true(!|windows1252_codec|::validate_windows1252(@c1_controls[..]));
+    require_true(assert_strict_invalid(direct_strict));
+    require_true(registry_valid);
+    require_true(assert_lossy_bytes(registry_web, @out_web[..], @expected_utf8[..], false));
+    require_true(
+        match |encoding_registry|::encoding_for_label("latin1") {
+            |encoding_registry|::EncodingLookup::Found { encoding } -> encoding in |encoding_domains|::EncodingId::Windows1252,
+            |encoding_registry|::EncodingLookup::Unknown -> false
+        }
+    );
+}
+
+public machine test_wpt_cjk_error_recovery()
+    satisfies WhatwgConformanceTests::run
+    crashes? Trap
+{
+    mutable out: [u8; 64];
+    let exp_fffd: [u8; 3] = [0xEFu8, 0xBFu8, 0xBDu8];
+    let exp_fffd_zero: [u8; 4] = [0xEFu8, 0xBFu8, 0xBDu8, 0x30u8];
+    let exp_fffd_del: [u8; 4] = [0xEFu8, 0xBFu8, 0xBDu8, 0x7Fu8];
+    let exp_fffd_at: [u8; 4] = [0xEFu8, 0xBFu8, 0xBDu8, 0x40u8];
+    let exp_fffd_a: [u8; 4] = [0xEFu8, 0xBFu8, 0xBDu8, 0x41u8];
+    let exp_fffd_sp: [u8; 4] = [0xEFu8, 0xBFu8, 0xBDu8, 0x20u8];
+    let exp_fffd_paren_x: [u8; 5] = [0xEFu8, 0xBFu8, 0xBDu8, 0x28u8, 0x58u8];
+    let exp_fffd_0a: [u8; 5] = [0xEFu8, 0xBFu8, 0xBDu8, 0x30u8, 0x41u8];
+    let exp_u0080: [u8; 2] = [0xC2u8, 0x80u8];
+
+    // 1. Shift_JIS: ASCII trail prepend vs non-ASCII trail consumption.
+    let sjis_ascii_trail: [u8; 2] = [0x81u8, 0x30u8];
+    require_true(assert_lossy_bytes(
+        |shift_jis_codec|::shift_jis_to_utf8(@sjis_ascii_trail[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd_zero[..],
+        true
+    ));
+    let sjis_del_trail: [u8; 2] = [0x81u8, 0x7Fu8];
+    require_true(assert_lossy_bytes(
+        |shift_jis_codec|::shift_jis_to_utf8(@sjis_del_trail[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd_del[..],
+        true
+    ));
+    let sjis_high_trail: [u8; 2] = [0x81u8, 0xFFu8];
+    require_true(assert_lossy_bytes(
+        |shift_jis_codec|::shift_jis_to_utf8(@sjis_high_trail[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd[..],
+        true
+    ));
+    let sjis_unmapped_ascii: [u8; 2] = [0x85u8, 0x40u8];
+    require_true(assert_lossy_bytes(
+        |shift_jis_codec|::shift_jis_to_utf8(@sjis_unmapped_ascii[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd_at[..],
+        true
+    ));
+
+    // 2. EUC-JP: 0x8F 3-byte recovery (ASCII prepend vs EOF consumption vs unmapped non-ASCII).
+    let euc_jp_1: [u8; 2] = [0x8Fu8, 0x41u8];
+    require_true(assert_lossy_bytes(
+        |euc_jp_codec|::euc_jp_to_utf8(@euc_jp_1[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd_a[..],
+        true
+    ));
+    let euc_jp_2: [u8; 2] = [0x8Fu8, 0xA1u8];
+    require_true(assert_lossy_bytes(
+        |euc_jp_codec|::euc_jp_to_utf8(@euc_jp_2[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd[..],
+        true
+    ));
+    let euc_jp_3: [u8; 3] = [0x8Fu8, 0xA1u8, 0x41u8];
+    require_true(assert_lossy_bytes(
+        |euc_jp_codec|::euc_jp_to_utf8(@euc_jp_3[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd_a[..],
+        true
+    ));
+    let euc_jp_4: [u8; 3] = [0x8Fu8, 0xA1u8, 0xA1u8];
+    require_true(assert_lossy_bytes(
+        |euc_jp_codec|::euc_jp_to_utf8(@euc_jp_4[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd[..],
+        true
+    ));
+
+    // 3. ISO-2022-JP: consecutive escapes (`ESC $ B ESC ( B A`), malformed escape (`ESC ( X`), `0x1B` in JIS trail.
+    let iso_empty_esc: [u8; 7] = [0x1Bu8, 0x24u8, 0x42u8, 0x1Bu8, 0x28u8, 0x42u8, 0x41u8];
+    require_true(assert_strict_invalid(|iso_2022_jp_codec|::iso_2022_jp_to_utf8(@iso_empty_esc[..], |encoding_domains|::TranscodeMode::Strict, @mutable out[..])));
+    require_true(assert_lossy_bytes(
+        |iso_2022_jp_codec|::iso_2022_jp_to_utf8(@iso_empty_esc[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd_a[..],
+        true
+    ));
+    let iso_bad_esc: [u8; 3] = [0x1Bu8, 0x28u8, 0x58u8];
+    require_true(assert_lossy_bytes(
+        |iso_2022_jp_codec|::iso_2022_jp_to_utf8(@iso_bad_esc[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd_paren_x[..],
+        true
+    ));
+    let iso_esc_in_trail: [u8; 8] = [0x1Bu8, 0x24u8, 0x42u8, 0x21u8, 0x1Bu8, 0x28u8, 0x42u8, 0x41u8];
+    require_true(assert_lossy_bytes(
+        |iso_2022_jp_codec|::iso_2022_jp_to_utf8(@iso_esc_in_trail[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd_a[..],
+        true
+    ));
+
+    // 4. GB18030 & GBK: truncated 2/3-byte quad EOF vs prepend on invalid 3rd byte.
+    let gb_trunc_2: [u8; 2] = [0x81u8, 0x30u8];
+    require_true(assert_lossy_bytes(
+        |gb18030_codec|::gb18030_to_utf8(@gb_trunc_2[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd[..],
+        true
+    ));
+    let gb_trunc_3_lead: [u8; 3] = [0x81u8, 0x30u8, 0x81u8];
+    require_true(assert_lossy_bytes(
+        |gb18030_codec|::gb18030_to_utf8(@gb_trunc_3_lead[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd[..],
+        true
+    ));
+    let gb_bad_third: [u8; 3] = [0x81u8, 0x30u8, 0x41u8];
+    require_true(assert_lossy_bytes(
+        |gb18030_codec|::gb18030_to_utf8(@gb_bad_third[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd_0a[..],
+        true
+    ));
+    let gbk_quad: [u8; 4] = [0x81u8, 0x30u8, 0x81u8, 0x30u8];
+    require_true(assert_lossy_bytes(
+        |gbk_codec|::gbk_to_utf8(@gbk_quad[..], |encoding_domains|::TranscodeMode::Strict, @mutable out[..]),
+        @out[..],
+        @exp_u0080[..],
+        false
+    ));
+    // WHATWG §10.2.2 step 4: U+E5E5 is unmappable in gb18030 encode (pointer 7457 decodes to U+E7C7).
+    let u_e5e5_utf8: [u8; 3] = [0xEEu8, 0x97u8, 0xA5u8];
+    require_true(assert_strict_invalid(|gb18030_codec|::utf8_to_gb18030(@u_e5e5_utf8[..], |encoding_domains|::TranscodeMode::Strict, @mutable out[..])));
+
+    // 5. Big5 & EUC-KR prepend on ASCII trail & unmapped pointer with ASCII trail.
+    let big5_unmapped_ascii: [u8; 2] = [0x81u8, 0x40u8];
+    require_true(assert_lossy_bytes(
+        |big5_codec|::big5_to_utf8(@big5_unmapped_ascii[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd_at[..],
+        true
+    ));
+    let euckr_bad_ascii: [u8; 2] = [0x81u8, 0x20u8];
+    require_true(assert_lossy_bytes(
+        |euc_kr_codec|::euc_kr_to_utf8(@euckr_bad_ascii[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd_sp[..],
+        true
+    ));
+}
+
+public machine test_wpt_utf8_and_utf16_recovery()
+    satisfies WhatwgConformanceTests::run
+    crashes? Trap
+{
+    mutable out: [u8; 32];
+
+    // UTF-8 maximal subpart: overlong E0 80 AF -> 3 replacement chars; truncated E2 82 41 -> 1 replacement + 'A'.
+    let overlong_3: [u8; 3] = [0xE0u8, 0x80u8, 0xAFu8];
+    let exp_3fffd: [u8; 9] = [
+        0xEFu8, 0xBFu8, 0xBDu8, 0xEFu8, 0xBFu8, 0xBDu8, 0xEFu8, 0xBFu8, 0xBDu8
+    ];
+    require_true(assert_lossy_bytes(
+        |encoding_registry|::decode_to_utf8_by_encoding(
+            |encoding_domains|::EncodingId::Utf8,
+            @overlong_3[..],
+            |encoding_domains|::TranscodeMode::Lossy,
+            @mutable out[..]
+        ),
+        @out[..],
+        @exp_3fffd[..],
+        true
+    ));
+
+    let trunc_2_ascii: [u8; 3] = [0xE2u8, 0x82u8, 0x41u8];
+    let exp_fffd_a: [u8; 4] = [0xEFu8, 0xBFu8, 0xBDu8, 0x41u8];
+    require_true(assert_lossy_bytes(
+        |encoding_registry|::decode_to_utf8_by_encoding(
+            |encoding_domains|::EncodingId::Utf8,
+            @trunc_2_ascii[..],
+            |encoding_domains|::TranscodeMode::Lossy,
+            @mutable out[..]
+        ),
+        @out[..],
+        @exp_fffd_a[..],
+        true
+    ));
+
+    // UTF-16LE lone high surrogate followed by 'A', and odd trailing byte.
+    let u16_lone_high: [u8; 4] = [0x00u8, 0xD8u8, 0x41u8, 0x00u8];
+    require_true(assert_lossy_bytes(
+        |utf16_codec|::utf16_le_to_utf8(@u16_lone_high[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_fffd_a[..],
+        true
+    ));
+
+    let u16_odd: [u8; 3] = [0x41u8, 0x00u8, 0x42u8];
+    let exp_a_fffd: [u8; 4] = [0x41u8, 0xEFu8, 0xBFu8, 0xBDu8];
+    require_true(assert_lossy_bytes(
+        |utf16_codec|::utf16_le_to_utf8(@u16_odd[..], |encoding_domains|::TranscodeMode::Lossy, @mutable out[..]),
+        @out[..],
+        @exp_a_fffd[..],
+        true
+    ));
+}
+
+machine hash_single_byte_encoding(
+    encoding_id: |encoding_domains|::EncodingId,
+    initial_hash: u64
+) -> u64
+    reaches none
+{
+    loop (encoding_id, 0u64, initial_hash)
+
+    machine loop(
+        encoding_id: |encoding_domains|::EncodingId,
+        pointer: u64,
+        current_hash: u64
+    ) -> u64
+        requires pointer <= 128u64
+        reaches none
+        terminates by 128u64 - pointer
+    {
+        transition pointer == 128u64 {
+            true -> current_hash,
+            false -> step(encoding_id, pointer, current_hash)
+        }
+
+        machine step(
+            encoding_id: |encoding_domains|::EncodingId,
+            pointer: u64,
+            current_hash: u64
+        ) -> u64
+            requires pointer < 128u64
+            reaches none
+            terminates by 128u64 - pointer
+        {
+            let input_one: [u8; 1] = [(128u64 + pointer) as u8];
+            mutable utf8_buf: [u8; 4];
+            let decoded: |encoding_domains|::TranscodeResult = |encoding_registry|::decode_to_utf8_by_encoding(
+                encoding_id,
+                @input_one[..],
+                |encoding_domains|::TranscodeMode::Strict,
+                @mutable utf8_buf[..]
+            );
+            let scalar: u32 = match decoded {
+                |encoding_domains|::TranscodeResult::Ok { written_length,.. } ->
+                    match written_length <= 4u64 {
+                        true ->
+                            match |utf8_codec|::decode_utf8_scalar(@utf8_buf[0u64..written_length], 0u64) {
+                                |utf8_codec|::DecodeScalarResult::Ok { scalar_value,.. } -> scalar_value,
+                                _ -> 0u32
+                            },
+                        false -> 0u32
+                    },
+                _ -> 0u32
+            };
+            let next_hash: u64 = fnv_mix_u32(current_hash, scalar);
+            loop (encoding_id, pointer + 1u64, next_hash)
+        }
+    }
+}
+
+public machine test_exhaustive_27_single_byte_tables_and_latin1_cp437()
+    satisfies WhatwgConformanceTests::run
+    crashes? Trap
+{
+    // Sweep all 27 WHATWG single-byte encodings in exact WHATWG encodings.json order through
+    // registry decode_to_utf8_by_encoding and match ground-truth FNV-64 checksum from official indexes.json.
+    let h0: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Ibm866, FNV_OFFSET_BASIS);
+    let h1: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Iso8859_2, h0);
+    let h2: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Iso8859_3, h1);
+    let h3: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Iso8859_4, h2);
+    let h4: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Iso8859_5, h3);
+    let h5: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Iso8859_6, h4);
+    let h6: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Iso8859_7, h5);
+    let h7: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Iso8859_8, h6);
+    let h8: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Iso8859_10, h7);
+    let h9: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Iso8859_13, h8);
+    let h10: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Iso8859_14, h9);
+    let h11: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Iso8859_15, h10);
+    let h12: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Iso8859_16, h11);
+    let h13: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Koi8R, h12);
+    let h14: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Koi8U, h13);
+    let h15: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Macintosh, h14);
+    let h16: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Windows874, h15);
+    let h17: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Windows1250, h16);
+    let h18: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Windows1251, h17);
+    let h19: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Windows1252, h18);
+    let h20: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Windows1253, h19);
+    let h21: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Windows1254, h20);
+    let h22: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Windows1255, h21);
+    let h23: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Windows1256, h22);
+    let h24: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Windows1257, h23);
+    let h25: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::Windows1258, h24);
+    let h26: u64 = hash_single_byte_encoding(|encoding_domains|::EncodingId::XMacCyrillic, h25);
+
+    require_true(h26 == 0xF1974C160ADC98CEu64);
+    require_true(check_latin1_all_256(0u64));
+    require_true(check_cp437_all_256(0u64));
+
+    machine check_latin1_all_256(
+        byte_index: u64
+    ) -> bool8
+        requires byte_index <= 256u64
+        reaches none
+        terminates by 256u64 - byte_index
+    {
+        transition byte_index == 256u64 {
+            true -> true,
+            false -> step_latin1(byte_index)
+        }
+
+        machine step_latin1(
+            byte_index: u64
+        ) -> bool8
+            requires byte_index < 256u64
+            reaches none
+            terminates by 256u64 - byte_index
+        {
+            let input_one: [u8; 1] = [byte_index as u8];
+            mutable utf8_buf: [u8; 4];
+            let dec: |encoding_domains|::TranscodeResult = |latin1_codec|::latin1_to_utf8(@input_one[..], @mutable utf8_buf[..]);
+            let ok_byte: bool8 = match dec {
+                |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> verify_latin1_roundtrip(@utf8_buf[..], written_length, byte_index as u8),
+                _ -> false
+            };
+            transition ok_byte {
+                true -> check_latin1_all_256(byte_index + 1u64),
+                false -> false
+            }
+        }
+
+        machine verify_latin1_roundtrip(
+            utf8_buf: @[u8],
+            utf8_len: u64,
+            expected_byte: u8
+        ) -> bool8
+            reaches none
+        {
+            transition utf8_len <= utf8_buf.length {
+                true -> check_encode(utf8_buf, utf8_len, expected_byte),
+                false -> false
+            }
+
+            machine check_encode(
+                utf8_buf: @[u8],
+                utf8_len: u64,
+                expected_byte: u8
+            ) -> bool8
+                requires utf8_len <= utf8_buf.length
+                reaches none
+            {
+                mutable roundtrip_buf: [u8; 2];
+                let enc: |encoding_domains|::TranscodeResult = |latin1_codec|::utf8_to_latin1(
+                    @utf8_buf[0u64..utf8_len],
+                    |encoding_domains|::TranscodeMode::Strict,
+                    @mutable roundtrip_buf[..]
+                );
+                transition enc {
+                    |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> written_length == 1u64 && roundtrip_buf[0u64] == expected_byte,
+                    _ -> false
+                }
+            }
+        }
+    }
+
+    machine check_cp437_all_256(
+        byte_index: u64
+    ) -> bool8
+        requires byte_index <= 256u64
+        reaches none
+        terminates by 256u64 - byte_index
+    {
+        transition byte_index == 256u64 {
+            true -> true,
+            false -> step_cp437(byte_index)
+        }
+
+        machine step_cp437(
+            byte_index: u64
+        ) -> bool8
+            requires byte_index < 256u64
+            reaches none
+            terminates by 256u64 - byte_index
+        {
+            let input_one: [u8; 1] = [byte_index as u8];
+            mutable utf8_buf: [u8; 4];
+            let dec: |encoding_domains|::TranscodeResult = |cp437_codec|::cp437_to_utf8(@input_one[..], @mutable utf8_buf[..]);
+            let ok_byte: bool8 = match dec {
+                |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> verify_cp437_roundtrip(@utf8_buf[..], written_length, byte_index as u8),
+                _ -> false
+            };
+            transition ok_byte {
+                true -> check_cp437_all_256(byte_index + 1u64),
+                false -> false
+            }
+        }
+
+        machine verify_cp437_roundtrip(
+            utf8_buf: @[u8],
+            utf8_len: u64,
+            expected_byte: u8
+        ) -> bool8
+            reaches none
+        {
+            transition utf8_len <= utf8_buf.length {
+                true -> check_encode(utf8_buf, utf8_len, expected_byte),
+                false -> false
+            }
+
+            machine check_encode(
+                utf8_buf: @[u8],
+                utf8_len: u64,
+                expected_byte: u8
+            ) -> bool8
+                requires utf8_len <= utf8_buf.length
+                reaches none
+            {
+                mutable roundtrip_buf: [u8; 2];
+                let enc: |encoding_domains|::TranscodeResult = |cp437_codec|::utf8_to_cp437(
+                    @utf8_buf[0u64..utf8_len],
+                    |encoding_domains|::TranscodeMode::Strict,
+                    @mutable roundtrip_buf[..]
+                );
+                transition enc {
+                    |encoding_domains|::TranscodeResult::Ok { written_length,.. } -> written_length == 1u64 && roundtrip_buf[0u64] == expected_byte,
+                    _ -> false
+                }
+            }
+        }
+    }
+}

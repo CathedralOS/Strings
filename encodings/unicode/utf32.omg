@@ -1,6 +1,170 @@
-// Layer 2: UTF-32LE and UTF-32BE validation and bidirectional UTF-8 transcoding (`reaches none`).
+// Layer 2: SIMD-accelerated UTF-32LE and UTF-32BE validation and bidirectional
+// UTF-8 transcoding (32B AVX2 + 16B portable SIMD ASCII fast paths, `reaches none`).
+use {hardware}/simd/mask.omg as simd_mask;
+use {hardware}/simd/simd.omg;
+use {hardware}/simd/u8x16.omg;
+use {hardware}/simd/u8x32.omg;
+use {omega}/language/core/hardware/x86_64.omg as x86;
 use encodings/domains.omg as encoding_domains;
 use encodings/unicode/utf8.omg as utf8_codec;
+use operations/simd_scan.omg;
+
+// Returns true when all 8 UTF-32 scalars in the 32-byte AVX2 chunk are ASCII (U+0000..=U+007F).
+machine is_utf32_chunk_all_ascii_32(
+    chunk: @|simd|::Lanes<u8, 32>,
+    big_endian: bool8
+) -> bool8
+    requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+    reaches none
+{
+    let le_mask: |simd|::Lanes<u8, 32> = |simd|::Lanes {
+        values: [
+            0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8,
+            0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8
+        ]
+    };
+    let be_mask: |simd|::Lanes<u8, 32> = |simd|::Lanes {
+        values: [
+            0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8,
+            0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8
+        ]
+    };
+    let mask_lanes: |simd|::Lanes<u8, 32> = match big_endian {
+        true -> be_mask,
+        false -> le_mask
+    };
+    let masked: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(chunk, @mask_lanes);
+    let zeros: |simd|::Lanes<u8, 32> = |u8x32|::splat(0u8);
+    let zero_eq: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@masked, @zeros);
+    |u8x32|::to_bitmask(@zero_eq) == 0xFFFFFFFFu32
+}
+
+// Returns true when all 4 UTF-32 scalars in the 16-byte chunk are ASCII (U+0000..=U+007F).
+machine is_utf32_chunk_all_ascii_16(
+    chunk: @|simd|::Lanes<u8, 16>,
+    big_endian: bool8
+) -> bool8
+    reaches none
+{
+    let le_mask: |simd|::Lanes<u8, 16> = |simd|::Lanes {
+        values: [
+            0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8
+        ]
+    };
+    let be_mask: |simd|::Lanes<u8, 16> = |simd|::Lanes {
+        values: [
+            0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8
+        ]
+    };
+    let mask_lanes: |simd|::Lanes<u8, 16> = match big_endian {
+        true -> be_mask,
+        false -> le_mask
+    };
+    let masked: |simd|::Lanes<u8, 16> = |u8x16|::bit_and(chunk, @mask_lanes);
+    let zeros: |simd|::Lanes<u8, 16> = |u8x16|::splat(0u8);
+    let zero_mask: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@masked, @zeros);
+    |simd_mask|::all_u8x16(@zero_mask)
+}
+
+// Packs two verified 32-byte ASCII UTF-32 chunks (16 scalars) into one 16-byte SIMD store.
+machine store_utf32_ascii_64_avx2(
+    first_chunk: @|simd|::Lanes<u8, 32>,
+    second_chunk: @|simd|::Lanes<u8, 32>,
+    big_endian: bool8,
+    destination: @mutable [u8],
+    written_length: u64
+)
+    requires destination.length >= 16u64 && written_length <= destination.length - 16u64
+    requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+    reaches none
+{
+    let shuf_le: |simd|::Lanes<u8, 32> = |simd|::Lanes {
+        values: [
+            0u8, 4u8, 8u8, 12u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0u8, 4u8, 8u8, 12u8, 0x80u8,
+            0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8
+        ]
+    };
+    let shuf_be: |simd|::Lanes<u8, 32> = |simd|::Lanes {
+        values: [
+            3u8, 7u8, 11u8, 15u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 3u8, 7u8, 11u8, 15u8, 0x80u8,
+            0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8
+        ]
+    };
+    let shuf: |simd|::Lanes<u8, 32> = match big_endian {
+        true -> shuf_be,
+        false -> shuf_le
+    };
+    let p0: |simd|::Lanes<u8, 32> = |u8x32|::shuffle_bytes(first_chunk, @shuf);
+    let p1: |simd|::Lanes<u8, 32> = |u8x32|::shuffle_bytes(second_chunk, @shuf);
+    let eight_0: |simd|::Lanes<u8, 16> = |u8x16|::zip_lo_u32(@|u8x32|::low_lane(@p0), @|u8x32|::high_lane(@p0));
+    let eight_1: |simd|::Lanes<u8, 16> = |u8x16|::zip_lo_u32(@|u8x32|::low_lane(@p1), @|u8x32|::high_lane(@p1));
+    let combined: |simd|::Lanes<u8, 16> = |u8x16|::zip_lo_u64(@eight_0, @eight_1);
+    |u8x16|::store_slice(destination, written_length, @combined);
+}
+
+// Writes 4 ASCII bytes extracted from a verified all-ASCII 16-byte UTF-32 chunk.
+machine store_utf32_ascii_chunk_16(
+    chunk: @|simd|::Lanes<u8, 16>,
+    big_endian: bool8,
+    destination: @mutable [u8],
+    written_length: u64
+)
+    requires destination.length >= 4u64 && written_length <= destination.length - 4u64
+    reaches none
+{
+    let byte_shift: u64 = match big_endian {
+        true -> 3u64,
+        false -> 0u64
+    };
+    destination[written_length] = chunk.values[byte_shift];
+    destination[written_length + 1u64] = chunk.values[4u64 + byte_shift];
+    destination[written_length + 2u64] = chunk.values[8u64 + byte_shift];
+    destination[written_length + 3u64] = chunk.values[12u64 + byte_shift];
+}
+
+// Widens 16 ASCII bytes into 64 UTF-32LE or UTF-32BE bytes using portable SIMD unpacks.
+machine widen_ascii_16_to_utf32(
+    source: @[u8],
+    source_offset: u64,
+    destination: @mutable [u8],
+    destination_offset: u64,
+    big_endian: bool8
+)
+    requires source.length >= 16u64 && source_offset <= source.length - 16u64
+    requires destination.length >= 64u64 && destination_offset <= destination.length - 64u64
+    reaches none
+{
+    let ascii: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(source, source_offset);
+    let zeros: |simd|::Lanes<u8, 16> = |u8x16|::splat(0u8);
+    let w_lo: |simd|::Lanes<u8, 16> = match big_endian {
+        true -> |u8x16|::zip_lo_u8(@zeros, @ascii),
+        false -> |u8x16|::zip_lo_u8(@ascii, @zeros)
+    };
+    let w_hi: |simd|::Lanes<u8, 16> = match big_endian {
+        true -> |u8x16|::zip_hi_u8(@zeros, @ascii),
+        false -> |u8x16|::zip_hi_u8(@ascii, @zeros)
+    };
+    let d0: |simd|::Lanes<u8, 16> = match big_endian {
+        true -> |u8x16|::zip_lo_u16(@zeros, @w_lo),
+        false -> |u8x16|::zip_lo_u16(@w_lo, @zeros)
+    };
+    let d1: |simd|::Lanes<u8, 16> = match big_endian {
+        true -> |u8x16|::zip_hi_u16(@zeros, @w_lo),
+        false -> |u8x16|::zip_hi_u16(@w_lo, @zeros)
+    };
+    let d2: |simd|::Lanes<u8, 16> = match big_endian {
+        true -> |u8x16|::zip_lo_u16(@zeros, @w_hi),
+        false -> |u8x16|::zip_lo_u16(@w_hi, @zeros)
+    };
+    let d3: |simd|::Lanes<u8, 16> = match big_endian {
+        true -> |u8x16|::zip_hi_u16(@zeros, @w_hi),
+        false -> |u8x16|::zip_hi_u16(@w_hi, @zeros)
+    };
+    |u8x16|::store_slice(destination, destination_offset, @d0);
+    |u8x16|::store_slice(destination, destination_offset + 16u64, @d1);
+    |u8x16|::store_slice(destination, destination_offset + 32u64, @d2);
+    |u8x16|::store_slice(destination, destination_offset + 48u64, @d3);
+}
 
 machine read_u32_ordered(
     input_bytes: @[u8],
@@ -56,9 +220,46 @@ machine validate_utf32_ordered(
 ) -> bool8
     reaches none
 {
-    transition (input_bytes.length % 4u64) != 0u64 {
-        true -> false,
-        false -> scan_scalars(input_bytes, 0u64, big_endian)
+    let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
+    transition {
+        (input_bytes.length % 4u64) != 0u64 -> false,
+        has_avx2 -> scan_scalars_avx2(input_bytes, 0u64, big_endian),
+        _ -> scan_scalars(input_bytes, 0u64, big_endian)
+    }
+
+    machine scan_scalars_avx2(
+        bytes: @[u8],
+        byte_offset: u64,
+        is_big_endian: bool8
+    ) -> bool8
+        requires byte_offset <= bytes.length
+        requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+        reaches none
+        terminates by bytes.length - byte_offset
+    {
+        transition {
+            byte_offset == bytes.length -> true,
+            bytes.length - byte_offset >= 32u64 -> try_simd_ascii_32(bytes, byte_offset, is_big_endian),
+            _ -> scan_scalars(bytes, byte_offset, is_big_endian)
+        }
+
+        machine try_simd_ascii_32(
+            bytes: @[u8],
+            byte_offset: u64,
+            is_big_endian: bool8
+        ) -> bool8
+            requires bytes.length >= 32u64 && byte_offset <= bytes.length - 32u64
+            requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, byte_offset);
+            let is_ascii: bool8 = is_utf32_chunk_all_ascii_32(@chunk, is_big_endian);
+            transition is_ascii {
+                true -> scan_scalars_avx2(bytes, byte_offset + 32u64, is_big_endian),
+                false -> scan_scalars(bytes, byte_offset, is_big_endian)
+            }
+        }
     }
 
     machine scan_scalars(
@@ -70,9 +271,27 @@ machine validate_utf32_ordered(
         reaches none
         terminates by bytes.length - byte_offset
     {
-        transition byte_offset == bytes.length {
-            true -> true,
-            false -> step_scalar(bytes, byte_offset, is_big_endian)
+        transition {
+            byte_offset == bytes.length -> true,
+            bytes.length - byte_offset >= 16u64 -> try_simd_ascii_16(bytes, byte_offset, is_big_endian),
+            _ -> step_scalar(bytes, byte_offset, is_big_endian)
+        }
+
+        machine try_simd_ascii_16(
+            bytes: @[u8],
+            byte_offset: u64,
+            is_big_endian: bool8
+        ) -> bool8
+            requires bytes.length >= 16u64 && byte_offset <= bytes.length - 16u64
+            reaches none
+            terminates by bytes.length - byte_offset
+        {
+            let chunk: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, byte_offset);
+            let is_ascii: bool8 = is_utf32_chunk_all_ascii_16(@chunk, is_big_endian);
+            transition is_ascii {
+                true -> scan_scalars(bytes, byte_offset + 16u64, is_big_endian),
+                false -> check_scalar(bytes, byte_offset, is_big_endian)
+            }
         }
 
         machine step_scalar(
@@ -159,7 +378,87 @@ machine utf32_ordered_to_utf8(
 ) -> |encoding_domains|::TranscodeResult
     reaches none
 {
-    decode_loop(input_bytes, 0u64, big_endian, mode, output_buffer, 0u64, false)
+    let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
+    transition has_avx2 {
+        true -> decode_loop_avx2(input_bytes, 0u64, big_endian, mode, output_buffer, 0u64, false),
+        false -> decode_loop(input_bytes, 0u64, big_endian, mode, output_buffer, 0u64, false)
+    }
+
+    machine decode_loop_avx2(
+        bytes: @[u8],
+        input_offset: u64,
+        is_big_endian: bool8,
+        transcode_mode: |encoding_domains|::TranscodeMode,
+        destination: @mutable [u8],
+        written_length: u64,
+        had_replacements: bool8
+    ) -> |encoding_domains|::TranscodeResult
+        requires input_offset <= bytes.length && written_length <= destination.length
+        requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+        reaches none
+        terminates by bytes.length - input_offset
+    {
+        transition bytes.length - input_offset >= 64u64 && destination.length - written_length >= 16u64 {
+            true -> try_avx2_64(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements),
+            false -> decode_loop(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements)
+        }
+
+        machine try_avx2_64(
+            bytes: @[u8],
+            input_offset: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires bytes.length >= 64u64 && input_offset <= bytes.length - 64u64
+            requires destination.length >= 16u64 && written_length <= destination.length - 16u64
+            requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let first_chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, input_offset);
+            let second_chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, input_offset + 32u64);
+            let both_ascii: bool8 = is_utf32_chunk_all_ascii_32(@first_chunk, is_big_endian) && is_utf32_chunk_all_ascii_32(@second_chunk, is_big_endian);
+            transition both_ascii {
+                true ->
+                    commit_avx2_64(
+                        bytes,
+                        input_offset,
+                        is_big_endian,
+                        transcode_mode,
+                        destination,
+                        written_length,
+                        had_replacements,
+                        @first_chunk,
+                        @second_chunk
+                    ),
+                false -> decode_loop(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements)
+            }
+
+            machine commit_avx2_64(
+                bytes: @[u8],
+                input_offset: u64,
+                is_big_endian: bool8,
+                transcode_mode: |encoding_domains|::TranscodeMode,
+                destination: @mutable [u8],
+                written_length: u64,
+                had_replacements: bool8,
+                first_chunk: @|simd|::Lanes<u8, 32>,
+                second_chunk: @|simd|::Lanes<u8, 32>
+            ) -> |encoding_domains|::TranscodeResult
+                requires bytes.length >= 64u64 && input_offset <= bytes.length - 64u64
+                requires destination.length >= 16u64 && written_length <= destination.length - 16u64
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+                terminates by bytes.length - input_offset
+            {
+                store_utf32_ascii_64_avx2(first_chunk, second_chunk, is_big_endian, destination, written_length);
+                decode_loop_avx2(bytes, input_offset + 64u64, is_big_endian, transcode_mode, destination, written_length + 16u64, had_replacements)
+            }
+        }
+    }
 
     machine emit_scalar(
         bytes: @[u8],
@@ -230,12 +529,55 @@ machine utf32_ordered_to_utf8(
         reaches none
         terminates by bytes.length - input_offset
     {
-        transition input_offset == bytes.length {
-            true -> |encoding_domains|::TranscodeResult::Ok {
+        transition {
+            input_offset == bytes.length -> |encoding_domains|::TranscodeResult::Ok {
                     written_length: written_length,
                     had_replacements: had_replacements
                 },
-            false -> step_decode(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements)
+            bytes.length - input_offset >= 16u64 && destination.length - written_length >= 4u64 ->
+                try_simd_ascii_decode_16(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements),
+            _ -> step_decode(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements)
+        }
+
+        machine try_simd_ascii_decode_16(
+            bytes: @[u8],
+            input_offset: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires bytes.length >= 16u64 && input_offset <= bytes.length - 16u64
+            requires destination.length >= 4u64 && written_length <= destination.length - 4u64
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let chunk: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, input_offset);
+            let is_ascii: bool8 = is_utf32_chunk_all_ascii_16(@chunk, is_big_endian);
+            transition is_ascii {
+                true -> commit_simd_ascii_16(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements, @chunk),
+                false -> decode_word(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements)
+            }
+
+            machine commit_simd_ascii_16(
+                bytes: @[u8],
+                input_offset: u64,
+                is_big_endian: bool8,
+                transcode_mode: |encoding_domains|::TranscodeMode,
+                destination: @mutable [u8],
+                written_length: u64,
+                had_replacements: bool8,
+                chunk: @|simd|::Lanes<u8, 16>
+            ) -> |encoding_domains|::TranscodeResult
+                requires bytes.length >= 16u64 && input_offset <= bytes.length - 16u64
+                requires destination.length >= 4u64 && written_length <= destination.length - 4u64
+                reaches none
+                terminates by bytes.length - input_offset
+            {
+                store_utf32_ascii_chunk_16(chunk, is_big_endian, destination, written_length);
+                decode_loop(bytes, input_offset + 16u64, is_big_endian, transcode_mode, destination, written_length + 4u64, had_replacements)
+            }
         }
 
         machine step_decode(
@@ -415,7 +757,75 @@ machine utf8_to_utf32_ordered(
                     written_length: written_length,
                     had_replacements: had_replacements
                 },
-            false -> step_encode(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements)
+            false -> try_ascii_run_or_encode(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements)
+        }
+
+        machine try_ascii_run_or_encode(
+            bytes: @[u8],
+            input_offset: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            let non_ascii_offset: u64 = |simd_scan|::first_non_ascii(bytes, input_offset);
+            let ascii_run: u64 = non_ascii_offset - input_offset;
+            transition ascii_run >= 16u64 {
+                true -> widen_chunk_16(bytes, input_offset, non_ascii_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements),
+                false -> step_encode(bytes, input_offset, is_big_endian, transcode_mode, destination, written_length, had_replacements)
+            }
+        }
+
+        machine widen_chunk_16(
+            bytes: @[u8],
+            input_offset: u64,
+            run_end: u64,
+            is_big_endian: bool8,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8
+        ) -> |encoding_domains|::TranscodeResult
+            requires bytes.length >= 16u64 && input_offset <= bytes.length - 16u64
+            requires input_offset + 16u64 <= run_end && run_end <= bytes.length
+            requires written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
+            transition destination.length - written_length < 64u64 {
+                true -> |encoding_domains|::TranscodeResult::BufferTooSmall,
+                false -> commit_chunk_16(bytes, input_offset, run_end, is_big_endian, transcode_mode, destination, written_length, had_replacements)
+            }
+
+            machine commit_chunk_16(
+                bytes: @[u8],
+                input_offset: u64,
+                run_end: u64,
+                is_big_endian: bool8,
+                transcode_mode: |encoding_domains|::TranscodeMode,
+                destination: @mutable [u8],
+                written_length: u64,
+                had_replacements: bool8
+            ) -> |encoding_domains|::TranscodeResult
+                requires bytes.length >= 16u64 && input_offset <= bytes.length - 16u64
+                requires input_offset + 16u64 <= run_end && run_end <= bytes.length
+                requires destination.length >= 64u64 && written_length <= destination.length - 64u64
+                reaches none
+                terminates by bytes.length - input_offset
+            {
+                widen_ascii_16_to_utf32(bytes, input_offset, destination, written_length, is_big_endian);
+                let next_offset: u64 = input_offset + 16u64;
+                let next_written: u64 = written_length + 64u64;
+                transition run_end - next_offset >= 16u64 {
+                    true -> widen_chunk_16(bytes, next_offset, run_end, is_big_endian, transcode_mode, destination, next_written, had_replacements),
+                    false -> encode_loop(bytes, next_offset, is_big_endian, transcode_mode, destination, next_written, had_replacements)
+                }
+            }
         }
 
         machine step_encode(

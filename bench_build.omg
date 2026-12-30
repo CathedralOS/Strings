@@ -1,0 +1,19 @@
+use {omega}/build/dependency.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg;
+use {system}/time/time_host.omg;
+use benchmarks/bench.omg as bench_app;
+
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Application { name: "strings_bench" };
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Bundled { name: "hardware" }));
+    let allowed: [BoundaryServiceReference; 3] = [
+        Build::service::<|process|::StandardOutput>(builder),
+        Build::service::<|time_host|::TimeHost>(builder),
+        Build::service::<|process_exit|::ProcessExit>(builder)
+    ];
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Bundled { name: "system" }), @allowed[..]);
+    Build::bind(builder, windows_x86_64::ProgramEntry, |bench_app|::main);
+}

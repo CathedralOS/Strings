@@ -789,10 +789,12 @@ public machine ascii_equal_ignore_case_simd(
             {
                 let lb: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(left, offset);
                 let rb: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(right, offset);
-                let l_mask: |simd_mask|::Mask<u8, 32> = |simd_mask|::and_u8x32(@|u8x32|::cmp_ge(@lb, upper_a), @|u8x32|::cmp_le(@lb, upper_z));
-                let r_mask: |simd_mask|::Mask<u8, 32> = |simd_mask|::and_u8x32(@|u8x32|::cmp_ge(@rb, upper_a), @|u8x32|::cmp_le(@rb, upper_z));
-                let l_folded: |simd|::Lanes<u8, 32> = |u8x32|::select(@l_mask, @|u8x32|::bit_or(@lb, case_bit), @lb);
-                let r_folded: |simd|::Lanes<u8, 32> = |u8x32|::select(@r_mask, @|u8x32|::bit_or(@rb, case_bit), @rb);
+                let l_clamped: |simd|::Lanes<u8, 32> = |u8x32|::min(@|u8x32|::max(@lb, upper_a), upper_z);
+                let r_clamped: |simd|::Lanes<u8, 32> = |u8x32|::min(@|u8x32|::max(@rb, upper_a), upper_z);
+                let l_delta: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@|u8x32|::equal_mask(@lb, @l_clamped), case_bit);
+                let r_delta: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@|u8x32|::equal_mask(@rb, @r_clamped), case_bit);
+                let l_folded: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@lb, @l_delta);
+                let r_folded: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@rb, @r_delta);
                 let eq_mask: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@l_folded, @r_folded);
                 let eq_bits: u32 = |u8x32|::to_bitmask(@eq_mask);
                 transition eq_bits == 0xFFFFFFFFu32 {
@@ -990,8 +992,10 @@ public machine ascii_transform_case_into(
                 terminates by source.length - offset
             {
                 let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(source, offset);
-                let in_range: |simd_mask|::Mask<u8, 32> = |simd_mask|::and_u8x32(@|u8x32|::cmp_ge(@block, lo_vec), @|u8x32|::cmp_le(@block, hi_vec));
-                let converted: |simd|::Lanes<u8, 32> = |u8x32|::select(@in_range, @|u8x32|::bit_xor(@block, flip_vec), @block);
+                let clamped: |simd|::Lanes<u8, 32> = |u8x32|::min(@|u8x32|::max(@block, lo_vec), hi_vec);
+                let in_range: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@block, @clamped);
+                let delta: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@in_range, flip_vec);
+                let converted: |simd|::Lanes<u8, 32> = |u8x32|::bit_xor(@block, @delta);
                 |u8x32|::store_slice(destination, offset, @converted);
                 transform_avx2_loop(source, destination, offset + 32u64, low_bound, high_bound, lo_vec, hi_vec, flip_vec)
             }
@@ -1161,8 +1165,10 @@ public machine ascii_transform_case_in_place(
                 terminates by target.length - offset
             {
                 let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(@target [..], offset);
-                let in_range: |simd_mask|::Mask<u8, 32> = |simd_mask|::and_u8x32(@|u8x32|::cmp_ge(@block, lo_vec), @|u8x32|::cmp_le(@block, hi_vec));
-                let converted: |simd|::Lanes<u8, 32> = |u8x32|::select(@in_range, @|u8x32|::bit_xor(@block, flip_vec), @block);
+                let clamped: |simd|::Lanes<u8, 32> = |u8x32|::min(@|u8x32|::max(@block, lo_vec), hi_vec);
+                let in_range: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@block, @clamped);
+                let delta: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@in_range, flip_vec);
+                let converted: |simd|::Lanes<u8, 32> = |u8x32|::bit_xor(@block, @delta);
                 |u8x32|::store_slice(target, offset, @converted);
                 transform_avx2_loop(target, offset + 32u64, low_bound, high_bound, lo_vec, hi_vec, flip_vec)
             }

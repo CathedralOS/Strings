@@ -1,0 +1,136 @@
+// Full Unicode 18.0.0 UCD tests: all-plane case folding, UAX #29 graphemes (incl. GB9c Indic Conjunct Break),
+// and UAX #15 caller-buffered NFC/NFD normalization (Psi + native).
+use {omega}/language/core/collections/slice.omg as slice_ops;
+use operations/unicode.omg as unicode_ops;
+
+public trait UnicodeUcdTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine require_true(
+    condition: bool8
+)
+    crashes? Trap
+    ensures condition
+{
+    transition condition {
+        true -> {},
+        false -> crash_trap()
+    }
+
+    machine crash_trap()
+        crashes? Trap
+        ensures false
+    {
+        crash Trap;
+    }
+}
+
+machine assert_norm_ok(
+    res: |unicode_ops|::NormalizeResult,
+    buf: @[u8],
+    expected: @[u8]
+) -> bool8
+    reaches none
+{
+    transition res {
+        |unicode_ops|::NormalizeResult::Ok { written_length } -> check_eq(buf, written_length, expected),
+        _ -> false
+    }
+
+    machine check_eq(
+        buf: @[u8],
+        written_length: u64,
+        expected: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        transition written_length == expected.length && written_length <= buf.length {
+            true -> |slice_ops|::bytes_equal(@buf[0u64..written_length], expected),
+            false -> false
+        }
+    }
+}
+
+public machine test_ucd_full_plane_case_folding()
+    satisfies UnicodeUcdTests::run
+    crashes? Trap
+{
+    // Armenian: U+0531 -> U+0561
+    require_true(|unicode_ops|::fold_unicode_scalar(0x0531u32) == 0x0561u32);
+    // Cherokee: U+13A0 -> U+13A0 (no), U+AB70 -> U+13A0 (Cherokee small -> capital in C+S!)
+    require_true(|unicode_ops|::fold_unicode_scalar(0xAB70u32) == 0x13A0u32);
+    // Deseret (Plane 1): U+10400 -> U+10428
+    require_true(|unicode_ops|::fold_unicode_scalar(0x10400u32) == 0x10428u32);
+    // Adlam (Plane 1): U+1E900 -> U+1E922
+    require_true(|unicode_ops|::fold_unicode_scalar(0x1E900u32) == 0x1E922u32);
+    // Kelvin sign U+212A -> 'k' (0x006B), Angstrom U+212B -> U+00E5
+    require_true(|unicode_ops|::fold_unicode_scalar(0x212Au32) == 0x006Bu32);
+    require_true(|unicode_ops|::fold_unicode_scalar(0x212Bu32) == 0x00E5u32);
+    // Sharp S (simple C+S): U+1E9E -> U+00DF
+    require_true(|unicode_ops|::fold_unicode_scalar(0x1E9Eu32) == 0x00DFu32);
+}
+
+public machine test_ucd_grapheme_gb9c_and_prepend()
+    satisfies UnicodeUcdTests::run
+    crashes? Trap
+{
+    // GB9c Indic Conjunct Break: Devanagari KA (0915) + VIRAMA (094D, InCB=Linker) + SSA (0937, InCB=Consonant) -> 1 cluster (9 bytes)!
+    let kssa: [u8; 9] = [
+        0xE0u8, 0xA4u8, 0x95u8, 0xE0u8, 0xA5u8, 0x8Du8, 0xE0u8, 0xA4u8, 0xB7u8
+    ];
+    require_true(|unicode_ops|::next_grapheme_boundary(@kssa[..], 0u64) == 9u64);
+    require_true(|unicode_ops|::prev_grapheme_boundary(@kssa[..], 9u64) == 0u64);
+
+    // Without Linker: Devanagari KA (0915) + SSA (0937) -> 2 clusters (3 bytes + 3 bytes)!
+    let ka_ssa: [u8; 6] = [0xE0u8, 0xA4u8, 0x95u8, 0xE0u8, 0xA4u8, 0xB7u8];
+    require_true(|unicode_ops|::next_grapheme_boundary(@ka_ssa[..], 0u64) == 3u64);
+
+    // GB9b Prepend: Arabic End of Ayah (06DD) + 'A' (0041) -> 1 cluster (3 bytes)!
+    let prepend_a: [u8; 3] = [0xDBu8, 0x9Du8, 0x41u8];
+    require_true(|unicode_ops|::next_grapheme_boundary(@prepend_a[..], 0u64) == 3u64);
+
+    // GB9b + GB5: Prepend (06DD) ÷ LF (000A) -> 2 clusters (2 bytes + 1 byte)!
+    let prepend_lf: [u8; 3] = [0xDBu8, 0x9Du8, 0x0Au8];
+    require_true(|unicode_ops|::next_grapheme_boundary(@prepend_lf[..], 0u64) == 2u64);
+}
+
+public machine test_ucd_normalization_nfc_and_nfd()
+    satisfies UnicodeUcdTests::run
+    crashes? Trap
+{
+    mutable out: [u8; 64];
+
+    // 1. Canonical ordering + NFC composition: D (0044) + dot above (0307, CCC=230) + dot below (0323, CCC=220)
+    //    NFD: 0044 0323 0307; NFC: 1E0C (E1 B8 8C) + 0307 (CC 87)
+    let d_above_below: [u8; 5] = [0x44u8, 0xCCu8, 0x87u8, 0xCCu8, 0xA3u8];
+    let exp_nfd: [u8; 5] = [0x44u8, 0xCCu8, 0xA3u8, 0xCCu8, 0x87u8];
+    let exp_nfc: [u8; 5] = [0xE1u8, 0xB8u8, 0x8Cu8, 0xCCu8, 0x87u8];
+    require_true(assert_norm_ok(|unicode_ops|::normalize_nfd(@d_above_below[..], @mutable out[..]), @out[..], @exp_nfd[..]));
+    require_true(assert_norm_ok(|unicode_ops|::normalize_nfc(@d_above_below[..], @mutable out[..]), @out[..], @exp_nfc[..]));
+
+    // 2. Hangul algorithmic decomposition & composition: U+AC01 (EA B0 81) <-> U+1100 U+1161 U+11A8 (E1 84 80 E1 85 A1 E1 86 A8)
+    let hangul_lvt: [u8; 3] = [0xEAu8, 0xB0u8, 0x81u8];
+    let hangul_jamo: [u8; 9] = [
+        0xE1u8, 0x84u8, 0x80u8, 0xE1u8, 0x85u8, 0xA1u8, 0xE1u8, 0x86u8, 0xA8u8
+    ];
+    require_true(assert_norm_ok(|unicode_ops|::normalize_nfd(@hangul_lvt[..], @mutable out[..]), @out[..], @hangul_jamo[..]));
+    require_true(assert_norm_ok(|unicode_ops|::normalize_nfc(@hangul_jamo[..], @mutable out[..]), @out[..], @hangul_lvt[..]));
+
+    // 3. CompositionExclusions: Angstrom U+212B (E2 84 AB) -> NFD A+030A (41 CC 8A) -> NFC U+00C5 (C3 85), NOT U+212B!
+    let angstrom: [u8; 3] = [0xE2u8, 0x84u8, 0xABu8];
+    let a_ring_nfc: [u8; 2] = [0xC3u8, 0x85u8];
+    require_true(assert_norm_ok(|unicode_ops|::normalize_nfc(@angstrom[..], @mutable out[..]), @out[..], @a_ring_nfc[..]));
+
+    // 4. Non-starter composition exclusion: Devanagari QA U+0958 (E0 A5 98) decomposes to KA+NUKTA (E0 A4 95 E0 A4 BC) and stays decomposed in NFC!
+    let dev_qa: [u8; 3] = [0xE0u8, 0xA5u8, 0x98u8];
+    let dev_ka_nukta: [u8; 6] = [0xE0u8, 0xA4u8, 0x95u8, 0xE0u8, 0xA4u8, 0xBCu8];
+    require_true(assert_norm_ok(|unicode_ops|::normalize_nfc(@dev_qa[..], @mutable out[..]), @out[..], @dev_ka_nukta[..]));
+
+    // 5. Invalid UTF-8 & BufferTooSmall handling
+    let bad_utf8: [u8; 2] = [0xFFu8, 0x41u8];
+    require_true(|unicode_ops|::normalize_nfc(@bad_utf8[..], @mutable out[..]) in |unicode_ops|::NormalizeResult::InvalidUtf8);
+    mutable tiny: [u8; 2];
+    require_true(|unicode_ops|::normalize_nfd(@hangul_lvt[..], @mutable tiny[..]) in |unicode_ops|::NormalizeResult::BufferTooSmall);
+}

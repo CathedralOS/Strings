@@ -837,6 +837,28 @@ public machine utf8_to_gb18030(
             reaches none
             terminates by bytes.length - input_offset
         {
+            // Per WHATWG §10.2.2 step 4: U+E5E5 is explicitly unmappable in gb18030 (pointer 7457 decodes to U+E7C7).
+            transition scalar_value == 0xE5E5u32 {
+                true -> handle_invalid(bytes, input_offset, step, transcode_mode, destination, written_length),
+                false -> encode_mappable_non_ascii(bytes, input_offset, step, transcode_mode, destination, written_length, had_replacements, scalar_value)
+            }
+        }
+
+        machine encode_mappable_non_ascii(
+            bytes: @[u8],
+            input_offset: u64,
+            step: u64,
+            transcode_mode: |encoding_domains|::TranscodeMode,
+            destination: @mutable [u8],
+            written_length: u64,
+            had_replacements: bool8,
+            scalar_value: u32
+        ) -> |encoding_domains|::TranscodeResult
+            requires input_offset < bytes.length && step > 0u64 && step <= bytes.length - input_offset
+            requires written_length <= destination.length
+            reaches none
+            terminates by bytes.length - input_offset
+        {
             let two_byte_pointer: u32 = |gb18030_table|::gb18030_encode_scalar(scalar_value);
             transition two_byte_pointer < 23940u32 {
                 true -> emit_two_byte(bytes, input_offset + step, transcode_mode, destination, written_length, had_replacements, two_byte_pointer),

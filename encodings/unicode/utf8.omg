@@ -1,5 +1,13 @@
 // Layer 1: Zero-allocation UTF-8 boundary inspection, strict scalar decoding,
-// caller-buffered scalar encoding, and SIMD-accelerated validation & counting (`reaches none`).
+// caller-buffered scalar encoding, and simdutf-grade Keiser-Lemire SIMD
+// multi-byte validation & fused single-pass scalar counting (`reaches none`).
+use {hardware}/simd/mask.omg as simd_mask;
+use {hardware}/simd/simd.omg;
+use {hardware}/simd/u16x8.omg;
+use {hardware}/simd/u8x16.omg;
+use {hardware}/simd/u8x32.omg;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+use {omega}/language/core/numeric/integer.omg as integer_ops;
 use operations/integer.omg as integer_format;
 use operations/simd_scan.omg;
 
@@ -386,9 +394,1065 @@ public machine format_utf8_scalar(
     }
 }
 
-// SIMD-accelerated UTF-8 validator: skips ASCII runs 32 bytes (AVX2) or 16 bytes
-// (SSE2/NEON/WASM128) at a time and strictly validates every multi-byte sequence.
-public machine validate_utf8(
+// ---------------------------------------------------------------------------
+// Keiser-Lemire SIMD UTF-8 validation & single-pass fused scalar counting
+// (32B AVX2 on x86_64, 16B SSSE3 / ARM64 NEON / Wasm128, scalar fallback).
+// ---------------------------------------------------------------------------
+
+machine kl_byte1_high_16(
+) -> |simd|::Lanes<u8, 16>
+    reaches none
+{
+    |simd|::Lanes {
+        values: [
+            0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x21u8, 0x01u8, 0x15u8, 0x49u8
+        ]
+    }
+}
+
+machine kl_byte1_low_16(
+) -> |simd|::Lanes<u8, 16>
+    reaches none
+{
+    |simd|::Lanes {
+        values: [
+            0xE7u8, 0xA3u8, 0x83u8, 0x83u8, 0x8Bu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xDBu8, 0xCBu8, 0xCBu8
+        ]
+    }
+}
+
+machine kl_byte2_high_16(
+) -> |simd|::Lanes<u8, 16>
+    reaches none
+{
+    |simd|::Lanes {
+        values: [
+            0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0xE6u8, 0xAEu8, 0xBAu8, 0xBAu8, 0x01u8, 0x01u8, 0x01u8, 0x01u8
+        ]
+    }
+}
+
+machine kl_incomplete_limits_16(
+) -> |simd|::Lanes<u8, 16>
+    reaches none
+{
+    |simd|::Lanes {
+        values: [
+            0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xEFu8, 0xDFu8, 0xBFu8
+        ]
+    }
+}
+
+machine kl_byte1_high_32(
+) -> |simd|::Lanes<u8, 32>
+    reaches none
+{
+    |simd|::Lanes {
+        values: [
+            0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x21u8, 0x01u8, 0x15u8, 0x49u8, 0x02u8, 0x02u8,
+            0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x21u8, 0x01u8, 0x15u8, 0x49u8
+        ]
+    }
+}
+
+machine kl_byte1_low_32(
+) -> |simd|::Lanes<u8, 32>
+    reaches none
+{
+    |simd|::Lanes {
+        values: [
+            0xE7u8, 0xA3u8, 0x83u8, 0x83u8, 0x8Bu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xDBu8, 0xCBu8, 0xCBu8, 0xE7u8, 0xA3u8,
+            0x83u8, 0x83u8, 0x8Bu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xCBu8, 0xDBu8, 0xCBu8, 0xCBu8
+        ]
+    }
+}
+
+machine kl_byte2_high_32(
+) -> |simd|::Lanes<u8, 32>
+    reaches none
+{
+    |simd|::Lanes {
+        values: [
+            0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0xE6u8, 0xAEu8, 0xBAu8, 0xBAu8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8,
+            0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0xE6u8, 0xAEu8, 0xBAu8, 0xBAu8, 0x01u8, 0x01u8, 0x01u8, 0x01u8
+        ]
+    }
+}
+
+machine kl_incomplete_limits_32(
+) -> |simd|::Lanes<u8, 32>
+    reaches none
+{
+    |simd|::Lanes {
+        values: [
+            0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+            0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xEFu8, 0xDFu8, 0xBFu8
+        ]
+    }
+}
+
+machine high_nibbles_16(
+    input_vec: @|simd|::Lanes<u8, 16>,
+    mask_0f: @|simd|::Lanes<u8, 16>
+) -> |simd|::Lanes<u8, 16>
+    reaches none
+{
+    let words: |simd|::Lanes<u16, 8> = |u16x8|::from_le_bytes(@input_vec.values[..], 0u64);
+    let shifted_words: |simd|::Lanes<u16, 8> = |u16x8|::shift_right::<4u64>(@words);
+    let shifted_bytes: |simd|::Lanes<u8, 16> = |u16x8|::to_le_bytes(@shifted_words);
+    |u8x16|::bit_and(@shifted_bytes, mask_0f)
+}
+
+machine kl_check_block_32(
+    prev: @|simd|::Lanes<u8, 32>,
+    curr: @|simd|::Lanes<u8, 32>,
+    b1h_tbl: @|simd|::Lanes<u8, 32>,
+    b1l_tbl: @|simd|::Lanes<u8, 32>,
+    b2h_tbl: @|simd|::Lanes<u8, 32>,
+    mask_0f: @|simd|::Lanes<u8, 32>,
+    lim_df: @|simd|::Lanes<u8, 32>,
+    lim_ef: @|simd|::Lanes<u8, 32>,
+    bias_7f: @|simd|::Lanes<u8, 32>,
+    bit_80: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+    reaches none
+{
+    let prev_hi: |simd|::Lanes<u8, 16> = |u8x32|::high_lane(prev);
+    let curr_lo: |simd|::Lanes<u8, 16> = |u8x32|::low_lane(curr);
+    let bridged: |simd|::Lanes<u8, 32> = |u8x32|::from_halves(@prev_hi, @curr_lo);
+    let prev1: |simd|::Lanes<u8, 32> = |u8x32|::align_right_const::<15u64>(curr, @bridged);
+    let prev2: |simd|::Lanes<u8, 32> = |u8x32|::align_right_const::<14u64>(curr, @bridged);
+    let prev3: |simd|::Lanes<u8, 32> = |u8x32|::align_right_const::<13u64>(curr, @bridged);
+
+    let p1_hi: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@|u8x32|::shift_right_words::<4u64>(@prev1), mask_0f);
+    let p1_lo: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@prev1, mask_0f);
+    let c_hi: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@|u8x32|::shift_right_words::<4u64>(curr), mask_0f);
+
+    let e1: |simd|::Lanes<u8, 32> = |u8x32|::shuffle_bytes(b1h_tbl, @p1_hi);
+    let e2: |simd|::Lanes<u8, 32> = |u8x32|::shuffle_bytes(b1l_tbl, @p1_lo);
+    let e3: |simd|::Lanes<u8, 32> = |u8x32|::shuffle_bytes(b2h_tbl, @c_hi);
+    let special: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@|u8x32|::bit_and(@e1, @e2), @e3);
+
+    let is_3: |simd|::Lanes<u8, 32> = |u8x32|::saturating_sub(@prev2, lim_df);
+    let is_4: |simd|::Lanes<u8, 32> = |u8x32|::saturating_sub(@prev3, lim_ef);
+    let is_3_or_4: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@is_3, @is_4);
+    let must_be_cont: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@|u8x32|::saturating_add(@is_3_or_4, bias_7f), bit_80);
+    |u8x32|::bit_xor(@special, @must_be_cont)
+}
+
+machine kl_check_block_16(
+    prev: @|simd|::Lanes<u8, 16>,
+    curr: @|simd|::Lanes<u8, 16>,
+    b1h_tbl: @|simd|::Lanes<u8, 16>,
+    b1l_tbl: @|simd|::Lanes<u8, 16>,
+    b2h_tbl: @|simd|::Lanes<u8, 16>,
+    mask_0f: @|simd|::Lanes<u8, 16>,
+    lim_df: @|simd|::Lanes<u8, 16>,
+    lim_ef: @|simd|::Lanes<u8, 16>,
+    bias_7f: @|simd|::Lanes<u8, 16>,
+    bit_80: @|simd|::Lanes<u8, 16>
+) -> |simd|::Lanes<u8, 16>
+    requires !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Ssse3)
+    reaches none
+{
+    let prev1: |simd|::Lanes<u8, 16> = |u8x16|::align_right_const::<15u64>(curr, prev);
+    let prev2: |simd|::Lanes<u8, 16> = |u8x16|::align_right_const::<14u64>(curr, prev);
+    let prev3: |simd|::Lanes<u8, 16> = |u8x16|::align_right_const::<13u64>(curr, prev);
+
+    let p1_hi: |simd|::Lanes<u8, 16> = high_nibbles_16(@prev1, mask_0f);
+    let p1_lo: |simd|::Lanes<u8, 16> = |u8x16|::bit_and(@prev1, mask_0f);
+    let c_hi: |simd|::Lanes<u8, 16> = high_nibbles_16(curr, mask_0f);
+
+    let e1: |simd|::Lanes<u8, 16> = |u8x16|::shuffle_bytes(b1h_tbl, @p1_hi);
+    let e2: |simd|::Lanes<u8, 16> = |u8x16|::shuffle_bytes(b1l_tbl, @p1_lo);
+    let e3: |simd|::Lanes<u8, 16> = |u8x16|::shuffle_bytes(b2h_tbl, @c_hi);
+    let special: |simd|::Lanes<u8, 16> = |u8x16|::bit_and(@|u8x16|::bit_and(@e1, @e2), @e3);
+
+    let is_3: |simd|::Lanes<u8, 16> = |u8x16|::saturating_sub(@prev2, lim_df);
+    let is_4: |simd|::Lanes<u8, 16> = |u8x16|::saturating_sub(@prev3, lim_ef);
+    let is_3_or_4: |simd|::Lanes<u8, 16> = |u8x16|::bit_or(@is_3, @is_4);
+    let must_be_cont: |simd|::Lanes<u8, 16> = |u8x16|::bit_and(@|u8x16|::saturating_add(@is_3_or_4, bias_7f), bit_80);
+    |u8x16|::bit_xor(@special, @must_be_cont)
+}
+
+machine copy_tail_bytes(
+    source: @[u8],
+    start_offset: u64,
+    destination: @mutable [u8],
+    count: u64
+)
+    requires start_offset <= source.length && count <= source.length - start_offset && count <= destination.length
+    reaches none
+{
+    copy_loop(source, start_offset, destination, 0u64, count)
+
+    machine copy_loop(
+        source: @[u8],
+        start_offset: u64,
+        destination: @mutable [u8],
+        copied: u64,
+        count: u64
+    )
+        requires start_offset <= source.length && count <= source.length - start_offset
+        requires copied <= count && count <= destination.length
+        reaches none
+        terminates by count - copied
+    {
+        transition copied < count {
+            true -> copy_step(source, start_offset, destination, copied, count),
+            false -> {}
+        }
+
+        machine copy_step(
+            source: @[u8],
+            start_offset: u64,
+            destination: @mutable [u8],
+            copied: u64,
+            count: u64
+        )
+            requires start_offset <= source.length && count <= source.length - start_offset
+            requires copied < count && count <= destination.length
+            reaches none
+            terminates by count - copied
+        {
+            destination[copied] = source[start_offset + copied];
+            copy_loop(source, start_offset, destination, copied + 1u64, count)
+        }
+    }
+}
+
+data FusedUtf8Result [copy] {
+    case Valid(scalar_count: u64);
+    case Invalid;
+}
+
+machine validate_and_count_avx2(
+    bytes: @[u8],
+    compute_count: bool8
+) -> FusedUtf8Result
+    requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+    reaches none
+{
+    let zeros: |simd|::Lanes<u8, 32> = |u8x32|::splat(0u8);
+    let b1h_tbl: |simd|::Lanes<u8, 32> = kl_byte1_high_32();
+    let b1l_tbl: |simd|::Lanes<u8, 32> = kl_byte1_low_32();
+    let b2h_tbl: |simd|::Lanes<u8, 32> = kl_byte2_high_32();
+    let inc_lim: |simd|::Lanes<u8, 32> = kl_incomplete_limits_32();
+    let mask_0f: |simd|::Lanes<u8, 32> = |u8x32|::splat(0x0Fu8);
+    let lim_df: |simd|::Lanes<u8, 32> = |u8x32|::splat(0xDFu8);
+    let lim_ef: |simd|::Lanes<u8, 32> = |u8x32|::splat(0xEFu8);
+    let bias_7f: |simd|::Lanes<u8, 32> = |u8x32|::splat(0x7Fu8);
+    let bit_80: |simd|::Lanes<u8, 32> = |u8x32|::splat(0x80u8);
+    let mask_c0: |simd|::Lanes<u8, 32> = |u8x32|::splat(0xC0u8);
+
+    scan_loop(
+        bytes,
+        0u64,
+        0u64,
+        compute_count,
+        zeros,
+        zeros,
+        zeros,
+        @zeros,
+        @b1h_tbl,
+        @b1l_tbl,
+        @b2h_tbl,
+        @inc_lim,
+        @mask_0f,
+        @lim_df,
+        @lim_ef,
+        @bias_7f,
+        @bit_80,
+        @mask_c0
+    )
+
+    machine scan_loop(
+        bytes: @[u8],
+        offset: u64,
+        scalar_count: u64,
+        compute_count: bool8,
+        prev: |simd|::Lanes<u8, 32>,
+        prev_inc: |simd|::Lanes<u8, 32>,
+        error_acc: |simd|::Lanes<u8, 32>,
+        zeros: @|simd|::Lanes<u8, 32>,
+        b1h_tbl: @|simd|::Lanes<u8, 32>,
+        b1l_tbl: @|simd|::Lanes<u8, 32>,
+        b2h_tbl: @|simd|::Lanes<u8, 32>,
+        inc_lim: @|simd|::Lanes<u8, 32>,
+        mask_0f: @|simd|::Lanes<u8, 32>,
+        lim_df: @|simd|::Lanes<u8, 32>,
+        lim_ef: @|simd|::Lanes<u8, 32>,
+        bias_7f: @|simd|::Lanes<u8, 32>,
+        bit_80: @|simd|::Lanes<u8, 32>,
+        mask_c0: @|simd|::Lanes<u8, 32>
+    ) -> FusedUtf8Result
+        requires offset <= bytes.length && scalar_count <= offset
+        requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+        reaches none
+        terminates by bytes.length - offset
+    {
+        transition bytes.length >= 32u64 && offset <= bytes.length - 32u64 {
+            true ->
+                step_block(
+                    bytes,
+                    offset,
+                    scalar_count,
+                    compute_count,
+                    prev,
+                    prev_inc,
+                    error_acc,
+                    zeros,
+                    b1h_tbl,
+                    b1l_tbl,
+                    b2h_tbl,
+                    inc_lim,
+                    mask_0f,
+                    lim_df,
+                    lim_ef,
+                    bias_7f,
+                    bit_80,
+                    mask_c0
+                ),
+            false ->
+                finish_tail(
+                    bytes,
+                    offset,
+                    scalar_count,
+                    compute_count,
+                    @prev,
+                    @prev_inc,
+                    @error_acc,
+                    zeros,
+                    b1h_tbl,
+                    b1l_tbl,
+                    b2h_tbl,
+                    mask_0f,
+                    lim_df,
+                    lim_ef,
+                    bias_7f,
+                    bit_80,
+                    mask_c0
+                )
+        }
+
+        machine step_block(
+            bytes: @[u8],
+            offset: u64,
+            scalar_count: u64,
+            compute_count: bool8,
+            prev: |simd|::Lanes<u8, 32>,
+            prev_inc: |simd|::Lanes<u8, 32>,
+            error_acc: |simd|::Lanes<u8, 32>,
+            zeros: @|simd|::Lanes<u8, 32>,
+            b1h_tbl: @|simd|::Lanes<u8, 32>,
+            b1l_tbl: @|simd|::Lanes<u8, 32>,
+            b2h_tbl: @|simd|::Lanes<u8, 32>,
+            inc_lim: @|simd|::Lanes<u8, 32>,
+            mask_0f: @|simd|::Lanes<u8, 32>,
+            lim_df: @|simd|::Lanes<u8, 32>,
+            lim_ef: @|simd|::Lanes<u8, 32>,
+            bias_7f: @|simd|::Lanes<u8, 32>,
+            bit_80: @|simd|::Lanes<u8, 32>,
+            mask_c0: @|simd|::Lanes<u8, 32>
+        ) -> FusedUtf8Result
+            requires bytes.length >= 32u64 && offset <= bytes.length - 32u64 && scalar_count <= offset && scalar_count <= bytes.length - 32u64
+            requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+            reaches none
+            terminates by bytes.length - offset
+        {
+            let curr: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+            let high_bits: u32 = |u8x32|::to_bitmask(@curr);
+            transition high_bits == 0u32 {
+                true ->
+                    step_ascii_32(
+                        bytes,
+                        offset,
+                        scalar_count,
+                        compute_count,
+                        curr,
+                        prev_inc,
+                        error_acc,
+                        zeros,
+                        b1h_tbl,
+                        b1l_tbl,
+                        b2h_tbl,
+                        inc_lim,
+                        mask_0f,
+                        lim_df,
+                        lim_ef,
+                        bias_7f,
+                        bit_80,
+                        mask_c0
+                    ),
+                false ->
+                    step_non_ascii_32(
+                        bytes,
+                        offset,
+                        scalar_count,
+                        compute_count,
+                        prev,
+                        curr,
+                        error_acc,
+                        zeros,
+                        b1h_tbl,
+                        b1l_tbl,
+                        b2h_tbl,
+                        inc_lim,
+                        mask_0f,
+                        lim_df,
+                        lim_ef,
+                        bias_7f,
+                        bit_80,
+                        mask_c0
+                    )
+            }
+
+            machine step_ascii_32(
+                bytes: @[u8],
+                offset: u64,
+                scalar_count: u64,
+                compute_count: bool8,
+                curr: |simd|::Lanes<u8, 32>,
+                prev_inc: |simd|::Lanes<u8, 32>,
+                error_acc: |simd|::Lanes<u8, 32>,
+                zeros: @|simd|::Lanes<u8, 32>,
+                b1h_tbl: @|simd|::Lanes<u8, 32>,
+                b1l_tbl: @|simd|::Lanes<u8, 32>,
+                b2h_tbl: @|simd|::Lanes<u8, 32>,
+                inc_lim: @|simd|::Lanes<u8, 32>,
+                mask_0f: @|simd|::Lanes<u8, 32>,
+                lim_df: @|simd|::Lanes<u8, 32>,
+                lim_ef: @|simd|::Lanes<u8, 32>,
+                bias_7f: @|simd|::Lanes<u8, 32>,
+                bit_80: @|simd|::Lanes<u8, 32>,
+                mask_c0: @|simd|::Lanes<u8, 32>
+            ) -> FusedUtf8Result
+                requires bytes.length >= 32u64 && offset <= bytes.length - 32u64 && scalar_count <= offset && scalar_count <= bytes.length - 32u64
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+                terminates by bytes.length - offset
+            {
+                let next_err: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@error_acc, @prev_inc);
+                let next_count: u64 = match compute_count {
+                    true -> scalar_count + 32u64,
+                    false -> scalar_count
+                };
+                scan_loop(
+                    bytes,
+                    offset + 32u64,
+                    next_count,
+                    compute_count,
+                    curr,
+                    $zeros,
+                    next_err,
+                    zeros,
+                    b1h_tbl,
+                    b1l_tbl,
+                    b2h_tbl,
+                    inc_lim,
+                    mask_0f,
+                    lim_df,
+                    lim_ef,
+                    bias_7f,
+                    bit_80,
+                    mask_c0
+                )
+            }
+
+            machine step_non_ascii_32(
+                bytes: @[u8],
+                offset: u64,
+                scalar_count: u64,
+                compute_count: bool8,
+                prev: |simd|::Lanes<u8, 32>,
+                curr: |simd|::Lanes<u8, 32>,
+                error_acc: |simd|::Lanes<u8, 32>,
+                zeros: @|simd|::Lanes<u8, 32>,
+                b1h_tbl: @|simd|::Lanes<u8, 32>,
+                b1l_tbl: @|simd|::Lanes<u8, 32>,
+                b2h_tbl: @|simd|::Lanes<u8, 32>,
+                inc_lim: @|simd|::Lanes<u8, 32>,
+                mask_0f: @|simd|::Lanes<u8, 32>,
+                lim_df: @|simd|::Lanes<u8, 32>,
+                lim_ef: @|simd|::Lanes<u8, 32>,
+                bias_7f: @|simd|::Lanes<u8, 32>,
+                bit_80: @|simd|::Lanes<u8, 32>,
+                mask_c0: @|simd|::Lanes<u8, 32>
+            ) -> FusedUtf8Result
+                requires bytes.length >= 32u64 && offset <= bytes.length - 32u64 && scalar_count <= offset && scalar_count <= bytes.length - 32u64
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+                terminates by bytes.length - offset
+            {
+                let block_err: |simd|::Lanes<u8, 32> = kl_check_block_32(@prev, @curr, b1h_tbl, b1l_tbl, b2h_tbl, mask_0f, lim_df, lim_ef, bias_7f, bit_80);
+                let next_err: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@error_acc, @block_err);
+                let next_inc: |simd|::Lanes<u8, 32> = |u8x32|::saturating_sub(@curr, inc_lim);
+                let added_leads: u64 = match compute_count {
+                    true -> {
+                        let top_two: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@curr, mask_c0);
+                        let cont: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@top_two, bit_80);
+                        let cont_count: u64 = |integer_ops|::count_ones_u32(|u8x32|::to_bitmask(@cont)) as u64;
+                        32u64 - cont_count
+                    },
+                    false -> 0u64
+                };
+                scan_loop(
+                    bytes,
+                    offset + 32u64,
+                    scalar_count + added_leads,
+                    compute_count,
+                    curr,
+                    next_inc,
+                    next_err,
+                    zeros,
+                    b1h_tbl,
+                    b1l_tbl,
+                    b2h_tbl,
+                    inc_lim,
+                    mask_0f,
+                    lim_df,
+                    lim_ef,
+                    bias_7f,
+                    bit_80,
+                    mask_c0
+                )
+            }
+        }
+
+        machine finish_tail(
+            bytes: @[u8],
+            offset: u64,
+            scalar_count: u64,
+            compute_count: bool8,
+            prev: @|simd|::Lanes<u8, 32>,
+            prev_inc: @|simd|::Lanes<u8, 32>,
+            error_acc: @|simd|::Lanes<u8, 32>,
+            zeros: @|simd|::Lanes<u8, 32>,
+            b1h_tbl: @|simd|::Lanes<u8, 32>,
+            b1l_tbl: @|simd|::Lanes<u8, 32>,
+            b2h_tbl: @|simd|::Lanes<u8, 32>,
+            mask_0f: @|simd|::Lanes<u8, 32>,
+            lim_df: @|simd|::Lanes<u8, 32>,
+            lim_ef: @|simd|::Lanes<u8, 32>,
+            bias_7f: @|simd|::Lanes<u8, 32>,
+            bit_80: @|simd|::Lanes<u8, 32>,
+            mask_c0: @|simd|::Lanes<u8, 32>
+        ) -> FusedUtf8Result
+            requires offset <= bytes.length && scalar_count <= offset && bytes.length - offset < 32u64
+            requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+            reaches none
+        {
+            let rem: u64 = bytes.length - offset;
+            transition rem == 0u64 {
+                true -> finish_empty_32(scalar_count, prev_inc, error_acc, zeros),
+                false ->
+                    finish_non_empty_32(
+                        bytes,
+                        offset,
+                        rem,
+                        scalar_count,
+                        compute_count,
+                        prev,
+                        error_acc,
+                        zeros,
+                        b1h_tbl,
+                        b1l_tbl,
+                        b2h_tbl,
+                        mask_0f,
+                        lim_df,
+                        lim_ef,
+                        bias_7f,
+                        bit_80,
+                        mask_c0
+                    )
+            }
+
+            machine finish_empty_32(
+                scalar_count: u64,
+                prev_inc: @|simd|::Lanes<u8, 32>,
+                error_acc: @|simd|::Lanes<u8, 32>,
+                zeros: @|simd|::Lanes<u8, 32>
+            ) -> FusedUtf8Result
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+            {
+                let final_err: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(error_acc, prev_inc);
+                let eq_zero: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@final_err, zeros);
+                let all_ok: bool8 = |u8x32|::to_bitmask(@eq_zero) == 0xFFFFFFFFu32;
+                transition all_ok {
+                    true -> FusedUtf8Result::Valid { scalar_count: scalar_count },
+                    false -> FusedUtf8Result::Invalid
+                }
+            }
+
+            machine finish_non_empty_32(
+                bytes: @[u8],
+                offset: u64,
+                rem: u64,
+                scalar_count: u64,
+                compute_count: bool8,
+                prev: @|simd|::Lanes<u8, 32>,
+                error_acc: @|simd|::Lanes<u8, 32>,
+                zeros: @|simd|::Lanes<u8, 32>,
+                b1h_tbl: @|simd|::Lanes<u8, 32>,
+                b1l_tbl: @|simd|::Lanes<u8, 32>,
+                b2h_tbl: @|simd|::Lanes<u8, 32>,
+                mask_0f: @|simd|::Lanes<u8, 32>,
+                lim_df: @|simd|::Lanes<u8, 32>,
+                lim_ef: @|simd|::Lanes<u8, 32>,
+                bias_7f: @|simd|::Lanes<u8, 32>,
+                bit_80: @|simd|::Lanes<u8, 32>,
+                mask_c0: @|simd|::Lanes<u8, 32>
+            ) -> FusedUtf8Result
+                requires offset <= bytes.length && scalar_count <= offset && rem == bytes.length - offset && rem > 0u64 && rem < 32u64
+                requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+                reaches none
+            {
+                mutable tail_buf: [u8; 32];
+                |u8x32|::store(@mutable tail_buf, zeros);
+                copy_tail_bytes(bytes, offset, @mutable tail_buf[..], rem);
+                let tail_vec: |simd|::Lanes<u8, 32> = |u8x32|::load(@tail_buf);
+                let tail_err: |simd|::Lanes<u8, 32> = kl_check_block_32(prev, @tail_vec, b1h_tbl, b1l_tbl, b2h_tbl, mask_0f, lim_df, lim_ef, bias_7f, bit_80);
+                let final_err: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(error_acc, @tail_err);
+                let eq_zero: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@final_err, zeros);
+                let valid: bool8 = |u8x32|::to_bitmask(@eq_zero) == 0xFFFFFFFFu32;
+                let added_leads: u64 = match compute_count && valid {
+                    true -> {
+                        let top_two: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@tail_vec, mask_c0);
+                        let cont: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@top_two, bit_80);
+                        let cont_count: u64 = |integer_ops|::count_ones_u32(|u8x32|::to_bitmask(@cont)) as u64;
+                        match cont_count <= rem {
+                            true -> rem - cont_count,
+                            false -> 0u64
+                        }
+                    },
+                    false -> 0u64
+                };
+                transition valid && added_leads <= rem {
+                    true -> FusedUtf8Result::Valid { scalar_count: scalar_count + added_leads },
+                    false -> FusedUtf8Result::Invalid
+                }
+            }
+        }
+    }
+}
+
+machine validate_and_count_128(
+    bytes: @[u8],
+    compute_count: bool8
+) -> FusedUtf8Result
+    requires !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Ssse3)
+    reaches none
+{
+    let zeros: |simd|::Lanes<u8, 16> = |u8x16|::splat(0u8);
+    let b1h_tbl: |simd|::Lanes<u8, 16> = kl_byte1_high_16();
+    let b1l_tbl: |simd|::Lanes<u8, 16> = kl_byte1_low_16();
+    let b2h_tbl: |simd|::Lanes<u8, 16> = kl_byte2_high_16();
+    let inc_lim: |simd|::Lanes<u8, 16> = kl_incomplete_limits_16();
+    let mask_0f: |simd|::Lanes<u8, 16> = |u8x16|::splat(0x0Fu8);
+    let lim_df: |simd|::Lanes<u8, 16> = |u8x16|::splat(0xDFu8);
+    let lim_ef: |simd|::Lanes<u8, 16> = |u8x16|::splat(0xEFu8);
+    let bias_7f: |simd|::Lanes<u8, 16> = |u8x16|::splat(0x7Fu8);
+    let bit_80: |simd|::Lanes<u8, 16> = |u8x16|::splat(0x80u8);
+    let mask_c0: |simd|::Lanes<u8, 16> = |u8x16|::splat(0xC0u8);
+
+    scan_loop(
+        bytes,
+        0u64,
+        0u64,
+        compute_count,
+        zeros,
+        zeros,
+        zeros,
+        @zeros,
+        @b1h_tbl,
+        @b1l_tbl,
+        @b2h_tbl,
+        @inc_lim,
+        @mask_0f,
+        @lim_df,
+        @lim_ef,
+        @bias_7f,
+        @bit_80,
+        @mask_c0
+    )
+
+    machine scan_loop(
+        bytes: @[u8],
+        offset: u64,
+        scalar_count: u64,
+        compute_count: bool8,
+        prev: |simd|::Lanes<u8, 16>,
+        prev_inc: |simd|::Lanes<u8, 16>,
+        error_acc: |simd|::Lanes<u8, 16>,
+        zeros: @|simd|::Lanes<u8, 16>,
+        b1h_tbl: @|simd|::Lanes<u8, 16>,
+        b1l_tbl: @|simd|::Lanes<u8, 16>,
+        b2h_tbl: @|simd|::Lanes<u8, 16>,
+        inc_lim: @|simd|::Lanes<u8, 16>,
+        mask_0f: @|simd|::Lanes<u8, 16>,
+        lim_df: @|simd|::Lanes<u8, 16>,
+        lim_ef: @|simd|::Lanes<u8, 16>,
+        bias_7f: @|simd|::Lanes<u8, 16>,
+        bit_80: @|simd|::Lanes<u8, 16>,
+        mask_c0: @|simd|::Lanes<u8, 16>
+    ) -> FusedUtf8Result
+        requires offset <= bytes.length && scalar_count <= offset
+        requires !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Ssse3)
+        reaches none
+        terminates by bytes.length - offset
+    {
+        transition bytes.length >= 16u64 && offset <= bytes.length - 16u64 {
+            true ->
+                step_block(
+                    bytes,
+                    offset,
+                    scalar_count,
+                    compute_count,
+                    prev,
+                    prev_inc,
+                    error_acc,
+                    zeros,
+                    b1h_tbl,
+                    b1l_tbl,
+                    b2h_tbl,
+                    inc_lim,
+                    mask_0f,
+                    lim_df,
+                    lim_ef,
+                    bias_7f,
+                    bit_80,
+                    mask_c0
+                ),
+            false ->
+                finish_tail(
+                    bytes,
+                    offset,
+                    scalar_count,
+                    compute_count,
+                    @prev,
+                    @prev_inc,
+                    @error_acc,
+                    zeros,
+                    b1h_tbl,
+                    b1l_tbl,
+                    b2h_tbl,
+                    mask_0f,
+                    lim_df,
+                    lim_ef,
+                    bias_7f,
+                    bit_80,
+                    mask_c0
+                )
+        }
+
+        machine step_block(
+            bytes: @[u8],
+            offset: u64,
+            scalar_count: u64,
+            compute_count: bool8,
+            prev: |simd|::Lanes<u8, 16>,
+            prev_inc: |simd|::Lanes<u8, 16>,
+            error_acc: |simd|::Lanes<u8, 16>,
+            zeros: @|simd|::Lanes<u8, 16>,
+            b1h_tbl: @|simd|::Lanes<u8, 16>,
+            b1l_tbl: @|simd|::Lanes<u8, 16>,
+            b2h_tbl: @|simd|::Lanes<u8, 16>,
+            inc_lim: @|simd|::Lanes<u8, 16>,
+            mask_0f: @|simd|::Lanes<u8, 16>,
+            lim_df: @|simd|::Lanes<u8, 16>,
+            lim_ef: @|simd|::Lanes<u8, 16>,
+            bias_7f: @|simd|::Lanes<u8, 16>,
+            bit_80: @|simd|::Lanes<u8, 16>,
+            mask_c0: @|simd|::Lanes<u8, 16>
+        ) -> FusedUtf8Result
+            requires bytes.length >= 16u64 && offset <= bytes.length - 16u64 && scalar_count <= offset && scalar_count <= bytes.length - 16u64
+            requires !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Ssse3)
+            reaches none
+            terminates by bytes.length - offset
+        {
+            let curr: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, offset);
+            let high_mask: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_ge(@curr, bit_80);
+            let high_bits: u64 = |simd_mask|::to_bitmask_u8x16(@high_mask);
+            transition high_bits == 0u64 {
+                true ->
+                    step_ascii_16(
+                        bytes,
+                        offset,
+                        scalar_count,
+                        compute_count,
+                        curr,
+                        prev_inc,
+                        error_acc,
+                        zeros,
+                        b1h_tbl,
+                        b1l_tbl,
+                        b2h_tbl,
+                        inc_lim,
+                        mask_0f,
+                        lim_df,
+                        lim_ef,
+                        bias_7f,
+                        bit_80,
+                        mask_c0
+                    ),
+                false ->
+                    step_non_ascii_16(
+                        bytes,
+                        offset,
+                        scalar_count,
+                        compute_count,
+                        prev,
+                        curr,
+                        error_acc,
+                        zeros,
+                        b1h_tbl,
+                        b1l_tbl,
+                        b2h_tbl,
+                        inc_lim,
+                        mask_0f,
+                        lim_df,
+                        lim_ef,
+                        bias_7f,
+                        bit_80,
+                        mask_c0
+                    )
+            }
+
+            machine step_ascii_16(
+                bytes: @[u8],
+                offset: u64,
+                scalar_count: u64,
+                compute_count: bool8,
+                curr: |simd|::Lanes<u8, 16>,
+                prev_inc: |simd|::Lanes<u8, 16>,
+                error_acc: |simd|::Lanes<u8, 16>,
+                zeros: @|simd|::Lanes<u8, 16>,
+                b1h_tbl: @|simd|::Lanes<u8, 16>,
+                b1l_tbl: @|simd|::Lanes<u8, 16>,
+                b2h_tbl: @|simd|::Lanes<u8, 16>,
+                inc_lim: @|simd|::Lanes<u8, 16>,
+                mask_0f: @|simd|::Lanes<u8, 16>,
+                lim_df: @|simd|::Lanes<u8, 16>,
+                lim_ef: @|simd|::Lanes<u8, 16>,
+                bias_7f: @|simd|::Lanes<u8, 16>,
+                bit_80: @|simd|::Lanes<u8, 16>,
+                mask_c0: @|simd|::Lanes<u8, 16>
+            ) -> FusedUtf8Result
+                requires bytes.length >= 16u64 && offset <= bytes.length - 16u64 && scalar_count <= offset && scalar_count <= bytes.length - 16u64
+                requires !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Ssse3)
+                reaches none
+                terminates by bytes.length - offset
+            {
+                let next_err: |simd|::Lanes<u8, 16> = |u8x16|::bit_or(@error_acc, @prev_inc);
+                let next_count: u64 = match compute_count {
+                    true -> scalar_count + 16u64,
+                    false -> scalar_count
+                };
+                scan_loop(
+                    bytes,
+                    offset + 16u64,
+                    next_count,
+                    compute_count,
+                    curr,
+                    $zeros,
+                    next_err,
+                    zeros,
+                    b1h_tbl,
+                    b1l_tbl,
+                    b2h_tbl,
+                    inc_lim,
+                    mask_0f,
+                    lim_df,
+                    lim_ef,
+                    bias_7f,
+                    bit_80,
+                    mask_c0
+                )
+            }
+
+            machine step_non_ascii_16(
+                bytes: @[u8],
+                offset: u64,
+                scalar_count: u64,
+                compute_count: bool8,
+                prev: |simd|::Lanes<u8, 16>,
+                curr: |simd|::Lanes<u8, 16>,
+                error_acc: |simd|::Lanes<u8, 16>,
+                zeros: @|simd|::Lanes<u8, 16>,
+                b1h_tbl: @|simd|::Lanes<u8, 16>,
+                b1l_tbl: @|simd|::Lanes<u8, 16>,
+                b2h_tbl: @|simd|::Lanes<u8, 16>,
+                inc_lim: @|simd|::Lanes<u8, 16>,
+                mask_0f: @|simd|::Lanes<u8, 16>,
+                lim_df: @|simd|::Lanes<u8, 16>,
+                lim_ef: @|simd|::Lanes<u8, 16>,
+                bias_7f: @|simd|::Lanes<u8, 16>,
+                bit_80: @|simd|::Lanes<u8, 16>,
+                mask_c0: @|simd|::Lanes<u8, 16>
+            ) -> FusedUtf8Result
+                requires bytes.length >= 16u64 && offset <= bytes.length - 16u64 && scalar_count <= offset && scalar_count <= bytes.length - 16u64
+                requires !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Ssse3)
+                reaches none
+                terminates by bytes.length - offset
+            {
+                let block_err: |simd|::Lanes<u8, 16> = kl_check_block_16(@prev, @curr, b1h_tbl, b1l_tbl, b2h_tbl, mask_0f, lim_df, lim_ef, bias_7f, bit_80);
+                let next_err: |simd|::Lanes<u8, 16> = |u8x16|::bit_or(@error_acc, @block_err);
+                let next_inc: |simd|::Lanes<u8, 16> = |u8x16|::saturating_sub(@curr, inc_lim);
+                let added_leads: u64 = match compute_count {
+                    true -> {
+                        let top_two: |simd|::Lanes<u8, 16> = |u8x16|::bit_and(@curr, mask_c0);
+                        let cont: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@top_two, bit_80);
+                        let cont_count: u64 = |integer_ops|::count_ones_u64(|simd_mask|::to_bitmask_u8x16(@cont)) as u64;
+                        match cont_count <= 16u64 {
+                            true -> 16u64 - cont_count,
+                            false -> 0u64
+                        }
+                    },
+                    false -> 0u64
+                };
+                scan_loop(
+                    bytes,
+                    offset + 16u64,
+                    scalar_count + added_leads,
+                    compute_count,
+                    curr,
+                    next_inc,
+                    next_err,
+                    zeros,
+                    b1h_tbl,
+                    b1l_tbl,
+                    b2h_tbl,
+                    inc_lim,
+                    mask_0f,
+                    lim_df,
+                    lim_ef,
+                    bias_7f,
+                    bit_80,
+                    mask_c0
+                )
+            }
+        }
+
+        machine finish_tail(
+            bytes: @[u8],
+            offset: u64,
+            scalar_count: u64,
+            compute_count: bool8,
+            prev: @|simd|::Lanes<u8, 16>,
+            prev_inc: @|simd|::Lanes<u8, 16>,
+            error_acc: @|simd|::Lanes<u8, 16>,
+            zeros: @|simd|::Lanes<u8, 16>,
+            b1h_tbl: @|simd|::Lanes<u8, 16>,
+            b1l_tbl: @|simd|::Lanes<u8, 16>,
+            b2h_tbl: @|simd|::Lanes<u8, 16>,
+            mask_0f: @|simd|::Lanes<u8, 16>,
+            lim_df: @|simd|::Lanes<u8, 16>,
+            lim_ef: @|simd|::Lanes<u8, 16>,
+            bias_7f: @|simd|::Lanes<u8, 16>,
+            bit_80: @|simd|::Lanes<u8, 16>,
+            mask_c0: @|simd|::Lanes<u8, 16>
+        ) -> FusedUtf8Result
+            requires offset <= bytes.length && scalar_count <= offset && bytes.length - offset < 16u64
+            requires !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Ssse3)
+            reaches none
+        {
+            let rem: u64 = bytes.length - offset;
+            transition rem == 0u64 {
+                true -> finish_empty_16(scalar_count, prev_inc, error_acc, zeros),
+                false ->
+                    finish_non_empty_16(
+                        bytes,
+                        offset,
+                        rem,
+                        scalar_count,
+                        compute_count,
+                        prev,
+                        error_acc,
+                        zeros,
+                        b1h_tbl,
+                        b1l_tbl,
+                        b2h_tbl,
+                        mask_0f,
+                        lim_df,
+                        lim_ef,
+                        bias_7f,
+                        bit_80,
+                        mask_c0
+                    )
+            }
+
+            machine finish_empty_16(
+                scalar_count: u64,
+                prev_inc: @|simd|::Lanes<u8, 16>,
+                error_acc: @|simd|::Lanes<u8, 16>,
+                zeros: @|simd|::Lanes<u8, 16>
+            ) -> FusedUtf8Result
+                reaches none
+            {
+                let final_err: |simd|::Lanes<u8, 16> = |u8x16|::bit_or(error_acc, prev_inc);
+                let eq_zero: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@final_err, zeros);
+                let all_ok: bool8 = |simd_mask|::all_u8x16(@eq_zero);
+                transition all_ok {
+                    true -> FusedUtf8Result::Valid { scalar_count: scalar_count },
+                    false -> FusedUtf8Result::Invalid
+                }
+            }
+
+            machine finish_non_empty_16(
+                bytes: @[u8],
+                offset: u64,
+                rem: u64,
+                scalar_count: u64,
+                compute_count: bool8,
+                prev: @|simd|::Lanes<u8, 16>,
+                error_acc: @|simd|::Lanes<u8, 16>,
+                zeros: @|simd|::Lanes<u8, 16>,
+                b1h_tbl: @|simd|::Lanes<u8, 16>,
+                b1l_tbl: @|simd|::Lanes<u8, 16>,
+                b2h_tbl: @|simd|::Lanes<u8, 16>,
+                mask_0f: @|simd|::Lanes<u8, 16>,
+                lim_df: @|simd|::Lanes<u8, 16>,
+                lim_ef: @|simd|::Lanes<u8, 16>,
+                bias_7f: @|simd|::Lanes<u8, 16>,
+                bit_80: @|simd|::Lanes<u8, 16>,
+                mask_c0: @|simd|::Lanes<u8, 16>
+            ) -> FusedUtf8Result
+                requires offset <= bytes.length && scalar_count <= offset && rem == bytes.length - offset && rem > 0u64 && rem < 16u64
+                requires !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Ssse3)
+                reaches none
+            {
+                mutable tail_buf: [u8; 16];
+                |u8x16|::store(@mutable tail_buf, zeros);
+                copy_tail_bytes(bytes, offset, @mutable tail_buf[..], rem);
+                let tail_vec: |simd|::Lanes<u8, 16> = |u8x16|::load(@tail_buf);
+                let tail_err: |simd|::Lanes<u8, 16> = kl_check_block_16(prev, @tail_vec, b1h_tbl, b1l_tbl, b2h_tbl, mask_0f, lim_df, lim_ef, bias_7f, bit_80);
+                let final_err: |simd|::Lanes<u8, 16> = |u8x16|::bit_or(error_acc, @tail_err);
+                let eq_zero: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@final_err, zeros);
+                let valid: bool8 = |simd_mask|::all_u8x16(@eq_zero);
+                let added_leads: u64 = match compute_count && valid {
+                    true -> {
+                        let top_two: |simd|::Lanes<u8, 16> = |u8x16|::bit_and(@tail_vec, mask_c0);
+                        let cont: |simd_mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@top_two, bit_80);
+                        let cont_count: u64 = |integer_ops|::count_ones_u64(|simd_mask|::to_bitmask_u8x16(@cont)) as u64;
+                        match cont_count <= rem {
+                            true -> rem - cont_count,
+                            false -> 0u64
+                        }
+                    },
+                    false -> 0u64
+                };
+                transition valid && added_leads <= rem {
+                    true -> FusedUtf8Result::Valid { scalar_count: scalar_count + added_leads },
+                    false -> FusedUtf8Result::Invalid
+                }
+            }
+        }
+    }
+}
+
+machine validate_utf8_scalar_fallback(
     input_bytes: @[u8]
 ) -> bool8
     reaches none
@@ -431,19 +1495,131 @@ public machine validate_utf8(
     }
 }
 
-// Counts Unicode scalars in `input_bytes`. Valid UTF-8 uses the SIMD non-continuation
-// byte counter (32B AVX2 / 16B portable SIMD); malformed UTF-8 falls back to exact
-// per-sequence scalar counting.
+machine is_fused_valid(
+    fused: FusedUtf8Result
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match fused {
+        FusedUtf8Result::Valid { .. } -> true,
+        FusedUtf8Result::Invalid -> false
+    };
+    ok
+}
+
+machine validate_utf8_avx2(
+    input_bytes: @[u8]
+) -> bool8
+    requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+    reaches none
+{
+    is_fused_valid(validate_and_count_avx2(input_bytes, false))
+}
+
+machine validate_utf8_128(
+    input_bytes: @[u8]
+) -> bool8
+    requires !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Ssse3)
+    reaches none
+{
+    is_fused_valid(validate_and_count_128(input_bytes, false))
+}
+
+// simdutf-grade Keiser-Lemire SIMD UTF-8 validator: validates BOTH ASCII and dense
+// multi-byte UTF-8 streams in 32-byte AVX2 blocks (x86_64) or 16-byte SSSE3 /
+// ARM64 NEON / Wasm128 blocks, with zero traps on all targets.
+public machine validate_utf8(
+    input_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
+    let has_128_shuffle: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Ssse3);
+    transition {
+        input_bytes.length < 16u64 -> validate_utf8_scalar_fallback(input_bytes),
+        has_avx2 && input_bytes.length >= 32u64 -> validate_utf8_avx2(input_bytes),
+        has_128_shuffle -> validate_utf8_128(input_bytes),
+        _ -> validate_utf8_scalar_fallback(input_bytes)
+    }
+}
+
+// Single-pass fused SIMD UTF-8 validator + scalar counter: counts Unicode scalars
+// in one pass over valid UTF-8 (32B AVX2 / 16B SSSE3+NEON+Wasm128), falling back
+// to exact per-sequence scalar counting only when malformed UTF-8 is encountered.
 public machine count_utf8_scalars(
     input_bytes: @[u8]
 ) -> u64
     reaches none
     ensures result <= input_bytes.length
 {
-    let is_valid: bool8 = validate_utf8(input_bytes);
-    transition is_valid {
-        true -> |simd_scan|::count_utf8_lead_bytes(input_bytes),
-        false -> count_loop(input_bytes, 0u64, 0u64)
+    let has_avx2: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2);
+    let has_128_shuffle: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Ssse3);
+    transition {
+        input_bytes.length < 16u64 -> count_loop(input_bytes, 0u64, 0u64),
+        has_avx2 && input_bytes.length >= 32u64 -> count_avx2(input_bytes),
+        has_128_shuffle -> count_128(input_bytes),
+        _ -> fallback_two_pass(input_bytes)
+    }
+
+    machine count_avx2(
+        bytes: @[u8]
+    ) -> u64
+        requires |x86|::cpu_supports(|x86|::Feature::Avx2)
+        reaches none
+        ensures result <= bytes.length
+    {
+        let fused: FusedUtf8Result = validate_and_count_avx2(bytes, true);
+        resolve_fused(bytes, fused)
+    }
+
+    machine count_128(
+        bytes: @[u8]
+    ) -> u64
+        requires !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Ssse3)
+        reaches none
+        ensures result <= bytes.length
+    {
+        let fused: FusedUtf8Result = validate_and_count_128(bytes, true);
+        resolve_fused(bytes, fused)
+    }
+
+    machine resolve_fused(
+        bytes: @[u8],
+        fused: FusedUtf8Result
+    ) -> u64
+        reaches none
+        ensures result <= bytes.length
+    {
+        transition fused {
+            FusedUtf8Result::Valid { scalar_count } -> clamp_valid(bytes, scalar_count),
+            FusedUtf8Result::Invalid -> count_loop(bytes, 0u64, 0u64)
+        }
+
+        machine clamp_valid(
+            bytes: @[u8],
+            scalar_count: u64
+        ) -> u64
+            reaches none
+            ensures result <= bytes.length
+        {
+            transition scalar_count <= bytes.length {
+                true -> scalar_count,
+                false -> count_loop(bytes, 0u64, 0u64)
+            }
+        }
+    }
+
+    machine fallback_two_pass(
+        bytes: @[u8]
+    ) -> u64
+        reaches none
+        ensures result <= bytes.length
+    {
+        let valid: bool8 = validate_utf8_scalar_fallback(bytes);
+        transition valid {
+            true -> |simd_scan|::count_utf8_lead_bytes(bytes),
+            false -> count_loop(bytes, 0u64, 0u64)
+        }
     }
 
     machine count_loop(
