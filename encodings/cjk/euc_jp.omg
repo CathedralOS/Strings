@@ -435,9 +435,15 @@ public machine euc_jp_to_utf8(
             reaches none
             terminates by bytes.length - input_offset
         {
-            transition bytes.length - input_offset < 3u64 {
-                true -> handle_invalid(bytes, input_offset, 1u64, transcode_mode, destination, written_length),
-                false ->
+            // 8F and a valid second byte form a pending JIS X 0212
+            // prefix. At EOF emit one error for the entire prefix.
+            // Restore an offending ASCII byte at either position.
+            transition {
+                bytes.length - input_offset < 2u64 -> handle_invalid(bytes, input_offset, 1u64, transcode_mode, destination, written_length),
+                bytes[input_offset + 1u64] <= 0x7Fu8 -> handle_invalid(bytes, input_offset, 1u64, transcode_mode, destination, written_length),
+                bytes.length - input_offset < 3u64 || bytes[input_offset + 1u64] < 0xA1u8 || bytes[input_offset + 1u64] > 0xFEu8 ->
+                    handle_invalid(bytes, input_offset, 2u64, transcode_mode, destination, written_length),
+                _ ->
                     emit_jis0212(
                         bytes,
                         input_offset,
@@ -462,12 +468,15 @@ public machine euc_jp_to_utf8(
             trail_byte: u8
         ) -> |encoding_domains|::TranscodeResult
             requires bytes.length >= 3u64 && input_offset <= bytes.length - 3u64 && written_length <= destination.length
+            requires lead_byte >= 0xA1u8 && lead_byte <= 0xFEu8
             reaches none
             terminates by bytes.length - input_offset
         {
-            transition lead_byte >= 0xA1u8 && lead_byte <= 0xFEu8 && trail_byte >= 0xA1u8 && trail_byte <= 0xFEu8 {
-                true -> emit_jis0212_mapped(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, trail_byte),
-                false -> handle_invalid(bytes, input_offset, 1u64, transcode_mode, destination, written_length)
+            transition {
+                trail_byte >= 0xA1u8 && trail_byte <= 0xFEu8 ->
+                    emit_jis0212_mapped(bytes, input_offset, transcode_mode, destination, written_length, had_replacements, lead_byte, trail_byte),
+                trail_byte <= 0x7Fu8 -> handle_invalid(bytes, input_offset, 2u64, transcode_mode, destination, written_length),
+                _ -> handle_invalid(bytes, input_offset, 3u64, transcode_mode, destination, written_length)
             }
         }
 
